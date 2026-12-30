@@ -585,7 +585,8 @@ export function createAppServer(options = {}) {
         grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
         subject_token: rawSessionJwt,
         subject_token_type: "urn:ietf:params:oauth:token-type:id_token",
-        requested_token_type: "urn:shopify:params:oauth:token-type:offline-access-token"
+        requested_token_type: "urn:shopify:params:oauth:token-type:offline-access-token",
+        expiring: 1
       };
 
       let tokenData;
@@ -620,10 +621,24 @@ export function createAppServer(options = {}) {
         throw err;
       }
 
+      const expiresIn = Number(tokenData?.expires_in);
+      const refreshExpiresIn = Number(tokenData?.refresh_token_expires_in);
       return Promise.resolve(
         store.upsertShop({
           shopDomain: normalizedShop,
           accessToken: accessToken.trim(),
+          expiresAt:
+            Number.isFinite(expiresIn) && expiresIn > 0
+              ? new Date(Date.now() + expiresIn * 1000).toISOString()
+              : null,
+          refreshToken:
+            typeof tokenData?.refresh_token === "string" && tokenData.refresh_token.trim()
+              ? tokenData.refresh_token.trim()
+              : null,
+          refreshTokenExpiresAt:
+            Number.isFinite(refreshExpiresIn) && refreshExpiresIn > 0
+              ? new Date(Date.now() + refreshExpiresIn * 1000).toISOString()
+              : null,
           scope: tokenData.scope || REQUIRED_SCOPES.join(","),
           installedAt: new Date().toISOString()
         })

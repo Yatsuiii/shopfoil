@@ -179,6 +179,41 @@ function isAdapterOperationRoute(method, pathname) {
   );
 }
 
+const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
+
+function computeTokenTimestamps(tokenData, nowMs = Date.now()) {
+  const expiresIn = Number(tokenData?.expires_in);
+  const refreshExpiresIn = Number(tokenData?.refresh_token_expires_in);
+  return {
+    expiresAt:
+      Number.isFinite(expiresIn) && expiresIn > 0
+        ? new Date(nowMs + expiresIn * 1000).toISOString()
+        : null,
+    refreshToken:
+      typeof tokenData?.refresh_token === "string" && tokenData.refresh_token.trim()
+        ? tokenData.refresh_token.trim()
+        : null,
+    refreshTokenExpiresAt:
+      Number.isFinite(refreshExpiresIn) && refreshExpiresIn > 0
+        ? new Date(nowMs + refreshExpiresIn * 1000).toISOString()
+        : null,
+  };
+}
+
+function isShopTokenUsable(shopRecord, nowMs = Date.now()) {
+  if (!shopRecord?.accessToken) {
+    return false;
+  }
+  if (!shopRecord.expiresAt) {
+    return true;
+  }
+  const expMs = Date.parse(shopRecord.expiresAt);
+  if (Number.isNaN(expMs)) {
+    return true;
+  }
+  return expMs - nowMs > TOKEN_REFRESH_BUFFER_MS;
+}
+
 async function exchangeManagedInstallToken({
   shopDomain,
   sessionToken,
@@ -199,6 +234,7 @@ async function exchangeManagedInstallToken({
       subject_token: sessionToken,
       subject_token_type: "urn:ietf:params:oauth:token-type:id_token",
       requested_token_type: "urn:shopify:params:oauth:token-type:offline-access-token",
+      expiring: 1,
     }),
   });
 
@@ -214,6 +250,45 @@ async function exchangeManagedInstallToken({
   const tokenData = await response.json();
   if (!tokenData?.access_token) {
     const err = new Error("Shopify Managed Install token exchange did not return an access_token");
+    err.statusCode = 502;
+    throw err;
+  }
+  return tokenData;
+}
+
+async function refreshShopifyOfflineToken({
+  shopDomain,
+  refreshToken,
+  apiKey,
+  apiSecret,
+  fetchImpl = globalThis.fetch,
+}) {
+  const response = await fetchImpl(`https://${shopDomain}/admin/oauth/access_token`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({
+      client_id: apiKey,
+      client_secret: apiSecret,
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+    }),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => "");
+    const err = new Error(
+      `Shopify offline token refresh failed with status ${response.status}: ${errText.slice(0, 200)}`,
+    );
+    err.statusCode = 502;
+    throw err;
+  }
+
+  const tokenData = await response.json();
+  if (!tokenData?.access_token) {
+    const err = new Error("Shopify offline token refresh did not return an access_token");
     err.statusCode = 502;
     throw err;
   }
@@ -295,6 +370,7 @@ async function handleOAuthCallbackRoute(request, url, config, d1Store, overrides
         client_id: config.shopifyApiKey,
         client_secret: config.shopifyApiSecret,
         code,
+        expiring: 1,
       }),
     });
     if (!tokenRes.ok) {
@@ -313,9 +389,13 @@ async function handleOAuthCallbackRoute(request, url, config, d1Store, overrides
     });
   }
 
+  const tokenMeta = computeTokenTimestamps(tokenData);
   await d1Store.upsertShop({
     shopDomain: shop,
     accessToken: tokenData.access_token,
+    expiresAt: tokenMeta.expiresAt,
+    refreshToken: tokenMeta.refreshToken,
+    refreshTokenExpiresAt: tokenMeta.refreshTokenExpiresAt,
     scope: tokenData.scope || REQUIRED_SCOPES.join(","),
     installedAt: new Date().toISOString(),
     installMethod: "oauth_callback",
@@ -504,64 +584,109 @@ export function createWorkerHandler(overrides = {}) {
           d1Store.hydrateShopCache(targetShopDomain),
         ]);
 
-        // 8. Live Shopify Managed Install Token Exchange (RFC 8693) when offline token is absent
+        // 8. Live Shopify Expiring Offline Token Refresh + Managed Install Token Exchange (RFC 8693)
         if (
           !config.demoMode &&
-          resolvedAuthType === "session_token" &&
-          sessionJwtToken &&
+          resolvedAuthType &&
           targetShopDomain &&
           config.shopifyApiKey &&
           config.shopifyApiSecret
         ) {
           const existingShop = session.store.getShop(targetShopDomain);
+          const tokenUsable = isShopTokenUsable(existingShop);
           const isExplicitExchange = method === "POST" && pathname === "/auth/token-exchange";
-          const needsExchange =
-            !existingShop?.accessToken &&
-            (isExplicitExchange || pathname.startsWith("/api/") || isAdapterOperationRoute(method, pathname));
 
-          if (needsExchange) {
-            const tokenData =
-              typeof overrides.managedTokenExchangeImpl === "function"
-                ? await overrides.managedTokenExchangeImpl({
-                    shopDomain: targetShopDomain,
-                    sessionToken: sessionJwtToken,
-                    apiKey: config.shopifyApiKey,
-                    apiSecret: config.shopifyApiSecret,
-                  })
-                : await exchangeManagedInstallToken({
-                    shopDomain: targetShopDomain,
-                    sessionToken: sessionJwtToken,
-                    apiKey: config.shopifyApiKey,
-                    apiSecret: config.shopifyApiSecret,
-                    fetchImpl: overrides.fetchImpl || globalThis.fetch,
-                  });
+          if (!tokenUsable && existingShop?.refreshToken && !isExplicitExchange && pathname.startsWith("/api/")) {
+            try {
+              const refreshed = await refreshShopifyOfflineToken({
+                shopDomain: targetShopDomain,
+                refreshToken: existingShop.refreshToken,
+                apiKey: config.shopifyApiKey,
+                apiSecret: config.shopifyApiSecret,
+                fetchImpl: overrides.fetchImpl || globalThis.fetch,
+              });
+              const meta = computeTokenTimestamps(refreshed);
+              session.store.upsertShop({
+                ...existingShop,
+                shopDomain: targetShopDomain,
+                accessToken: refreshed.access_token,
+                expiresAt: meta.expiresAt,
+                refreshToken: meta.refreshToken || existingShop.refreshToken,
+                refreshTokenExpiresAt: meta.refreshTokenExpiresAt || existingShop.refreshTokenExpiresAt,
+                scope: refreshed.scope || existingShop.scope || REQUIRED_SCOPES.join(","),
+              });
+            } catch (refreshErr) {
+              if (resolvedAuthType !== "session_token") {
+                throw refreshErr;
+              }
+              // Fall through to session-token re-exchange below
+            }
+          }
 
-            session.store.upsertShop({
-              shopDomain: targetShopDomain,
-              accessToken: tokenData.access_token,
-              scope: tokenData.scope || REQUIRED_SCOPES.join(","),
-              installedAt: existingShop?.installedAt || new Date().toISOString(),
-              installMethod: "managed_token_exchange",
-            });
+          const currentShop = session.store.getShop(targetShopDomain);
+          const currentUsable = isShopTokenUsable(currentShop);
+          if (resolvedAuthType === "session_token" && sessionJwtToken) {
+            const needsExchange =
+              !currentUsable &&
+              (isExplicitExchange || pathname.startsWith("/api/") || isAdapterOperationRoute(method, pathname));
 
-            if (isExplicitExchange) {
-              await session.flush();
+            if (needsExchange) {
+              const tokenData =
+                typeof overrides.managedTokenExchangeImpl === "function"
+                  ? await overrides.managedTokenExchangeImpl({
+                      shopDomain: targetShopDomain,
+                      sessionToken: sessionJwtToken,
+                      apiKey: config.shopifyApiKey,
+                      apiSecret: config.shopifyApiSecret,
+                    })
+                  : await exchangeManagedInstallToken({
+                      shopDomain: targetShopDomain,
+                      sessionToken: sessionJwtToken,
+                      apiKey: config.shopifyApiKey,
+                      apiSecret: config.shopifyApiSecret,
+                      fetchImpl: overrides.fetchImpl || globalThis.fetch,
+                    });
+
+              const meta = computeTokenTimestamps(tokenData);
+              session.store.upsertShop({
+                shopDomain: targetShopDomain,
+                accessToken: tokenData.access_token,
+                expiresAt: meta.expiresAt,
+                refreshToken: meta.refreshToken,
+                refreshTokenExpiresAt: meta.refreshTokenExpiresAt,
+                scope: tokenData.scope || REQUIRED_SCOPES.join(","),
+                installedAt: currentShop?.installedAt || new Date().toISOString(),
+                installMethod: "managed_token_exchange",
+              });
+
+              if (isExplicitExchange) {
+                await session.flush();
+                return jsonResponse(200, {
+                  ok: true,
+                  shopDomain: targetShopDomain,
+                  scope: tokenData.scope || REQUIRED_SCOPES.join(","),
+                  installed: true,
+                  installMethod: "managed_token_exchange",
+                });
+              }
+            } else if (isExplicitExchange) {
               return jsonResponse(200, {
                 ok: true,
                 shopDomain: targetShopDomain,
-                scope: tokenData.scope || REQUIRED_SCOPES.join(","),
+                scope: currentShop.scope || REQUIRED_SCOPES.join(","),
                 installed: true,
-                installMethod: "managed_token_exchange",
+                alreadyInstalled: true,
               });
             }
           } else if (isExplicitExchange) {
-            return jsonResponse(200, {
-              ok: true,
-              shopDomain: targetShopDomain,
-              scope: existingShop.scope || REQUIRED_SCOPES.join(","),
-              installed: true,
-              alreadyInstalled: true,
-            });
+            return jsonResponse(
+              401,
+              {
+                ok: false,
+                error: "Valid Shopify App Bridge session token is required for token exchange",
+              },
+              SESSION_RETRY_HEADERS,
+            );
           }
         } else if (method === "POST" && pathname === "/auth/token-exchange") {
           return jsonResponse(

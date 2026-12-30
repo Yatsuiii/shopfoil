@@ -693,7 +693,8 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
         grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
         subject_token: freshJwt,
         subject_token_type: "urn:ietf:params:oauth:token-type:id_token",
-        requested_token_type: "urn:shopify:params:oauth:token-type:offline-access-token"
+        requested_token_type: "urn:shopify:params:oauth:token-type:offline-access-token",
+        expiring: 1
       });
 
       const persistedShop = managedStore.getShop(freshShop);
