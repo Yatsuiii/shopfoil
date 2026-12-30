@@ -9,7 +9,6 @@ embedded = true
 
 [build]
 automatically_update_urls_on_dev = false
-include_config_on_deploy = true
 
 [access_scopes]
 # Zero Protected Customer Data (PCD) scopes and zero write_themes scope in v1.
