@@ -1,5 +1,6 @@
 {
   "name": "@shopfoil/mcp-server",
+  "mcpName": "io.github.Yatsuiii/shopfoil-mcp",
   "version": "0.1.0",
   "description": "Plan-first Shopify Admin MCP server with dry-run diffs, deterministic guardrails, independent GraphQL read-back verification, and signed Ed25519 receipts.",
   "license": "MIT",
