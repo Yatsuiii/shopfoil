@@ -15,13 +15,13 @@ export function buildServerConfig({
   if (demo) {
     return {
       command: "npx",
-      args: ["-y", "@shopfoil/mcp-server", "--demo"]
+      args: ["-y", "shopfoil-mcp", "--demo"]
     };
   }
 
   return {
     command: "npx",
-    args: ["-y", "@shopfoil/mcp-server"],
+    args: ["-y", "shopfoil-mcp"],
     env: {
       SHOPFOIL_URL: url,
       SHOPFOIL_TOKEN: token
@@ -72,7 +72,7 @@ function formatClaudeCodeSection(remoteConfig, demoConfig, demoOnly) {
   if (!demoOnly) {
     lines.push(
       "CLI command (remote ShopFoil backend):",
-      `  claude mcp add shopfoil -e SHOPFOIL_URL=${remoteConfig.env.SHOPFOIL_URL} -e SHOPFOIL_TOKEN=${remoteConfig.env.SHOPFOIL_TOKEN} -- npx -y @shopfoil/mcp-server`,
+      `  claude mcp add shopfoil -e SHOPFOIL_URL=${remoteConfig.env.SHOPFOIL_URL} -e SHOPFOIL_TOKEN=${remoteConfig.env.SHOPFOIL_TOKEN} -- npx -y shopfoil-mcp`,
       "",
       "Or add to project .mcp.json:",
       formatJsonBlock(remoteConfig),
@@ -81,7 +81,7 @@ function formatClaudeCodeSection(remoteConfig, demoConfig, demoOnly) {
   }
   lines.push(
     "Zero-config local demo mode (in-process Shopify 2026-01 mock, 18 SKUs):",
-    "  claude mcp add shopfoil-demo -- npx -y @shopfoil/mcp-server --demo",
+    "  claude mcp add shopfoil-demo -- npx -y shopfoil-mcp --demo",
     "",
     "Or add demo mode to .mcp.json:",
     formatJsonBlock(demoConfig)

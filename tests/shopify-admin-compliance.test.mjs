@@ -208,13 +208,18 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
     for (const wh of webhookRoutes) {
       const rawBody = Buffer.from(JSON.stringify(wh.payload), "utf8");
 
-      // Missing HMAC -> 401
-      const missingRes = await fetch(`${baseUrl}${wh.path}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: rawBody
-      });
-      assert.equal(missingRes.status, 401, `${wh.path} must reject missing HMAC with 401`);
+    // Missing HMAC -> 401 (must NOT include session-retry header)
+    const missingRes = await fetch(`${baseUrl}${wh.path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: rawBody
+    });
+    assert.equal(missingRes.status, 401, `${wh.path} must reject missing HMAC with 401`);
+    assert.equal(
+      missingRes.headers.get("x-shopify-retry-invalid-session-request"),
+      null,
+      `${wh.path} webhook 401 must not set X-Shopify-Retry-Invalid-Session-Request`
+    );
 
       // Invalid/tampered HMAC -> 401
       const badHmac = signWebhookHmac(rawBody, "wrong-secret");
@@ -264,16 +269,18 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
   });
 
   test("4. Non-demo auth enforcement: JWT negative controls and API token cannot self-approve", async () => {
-    // Unauthenticated -> 401
+    // Unauthenticated -> 401 with X-Shopify-Retry-Invalid-Session-Request: 1
     const unauthRes = await fetch(`${baseUrl}/api/overview`);
     assert.equal(unauthRes.status, 401);
+    assert.equal(unauthRes.headers.get("x-shopify-retry-invalid-session-request"), "1");
 
-    // Expired JWT -> 401
+    // Expired JWT -> 401 with X-Shopify-Retry-Invalid-Session-Request: 1
     const expiredJwt = makeAppBridgeJwt({ exp: Math.floor(Date.now() / 1000) - 30 });
     const expiredRes = await fetch(`${baseUrl}/api/overview`, {
       headers: { Authorization: `Bearer ${expiredJwt}` }
     });
     assert.equal(expiredRes.status, 401);
+    assert.equal(expiredRes.headers.get("x-shopify-retry-invalid-session-request"), "1");
 
     // Wrong aud JWT -> 401
     const wrongAudJwt = makeAppBridgeJwt({ aud: "different_client_id" });
@@ -747,5 +754,86 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
       await managedServer.close();
       await demoServer.close();
     }
+  });
+
+  test("8. Public legal/support routes, App Bridge path routes, and POST /webhooks/app/uninstalled accessToken clear", async () => {
+    // Public compliance & support HTML pages (unauthenticated, 200, text/html, cacheable)
+    const publicChecks = [
+      { path: "/privacy", mustContain: [/Privacy Policy/, /support@agentreceipts\.tech/, /350 Sansome St/, /shop\/redact/] },
+      { path: "/support", mustContain: [/Support &amp; Setup Guide|Support & Setup Guide/, /support@agentreceipts\.tech/, /\/privacy/, /\/terms/] },
+      { path: "/terms", mustContain: [/Terms of Service/, /Shopify Managed Pricing/, /MIT License/] }
+    ];
+    for (const check of publicChecks) {
+      const res = await fetch(`${baseUrl}${check.path}`);
+      assert.equal(res.status, 200, `${check.path} must return 200`);
+      assert.match(res.headers.get("content-type") || "", /text\/html;\s*charset=utf-8/i);
+      assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+      const html = await res.text();
+      for (const pattern of check.mustContain) {
+        assert.match(html, pattern, `${check.path} missing expected content: ${pattern}`);
+      }
+    }
+
+    // App Bridge <ui-nav-menu> path routes serve embedded index.html with frame-ancestors CSP
+    for (const uiPath of ["/snapshots", "/policy", "/connect"]) {
+      const res = await fetch(`${baseUrl}${uiPath}?shop=${encodeURIComponent(TEST_SHOP)}`);
+      assert.equal(res.status, 200, `${uiPath} must serve embedded UI`);
+      assert.match(res.headers.get("content-type") || "", /text\/html/i);
+      assert.equal(
+        res.headers.get("content-security-policy"),
+        `frame-ancestors https://${TEST_SHOP} https://admin.shopify.com;`
+      );
+      const html = await res.text();
+      assert.match(html, /href="\/snapshots"/);
+      assert.match(html, /href="\/policy"/);
+      assert.match(html, /href="\/connect"/);
+      assert.match(html, /cdn\.shopify\.com\/shopifycloud\/app-bridge\.js/);
+    }
+
+    // POST /webhooks/app/uninstalled enforces HMAC (401 without retry header) and clears accessToken immediately
+    const uninstallShop = "reinstall-store.myshopify.com";
+    store.upsertShop({
+      shopDomain: uninstallShop,
+      accessToken: "shpat_to_be_cleared_on_uninstall",
+      scope: REQUIRED_SCOPES.join(",")
+    });
+    assert.equal(store.getShop(uninstallShop).accessToken, "shpat_to_be_cleared_on_uninstall");
+
+    const uninstallBody = Buffer.from(
+      JSON.stringify({ id: 4242, myshopify_domain: uninstallShop }),
+      "utf8"
+    );
+
+    const badRes = await fetch(`${baseUrl}/webhooks/app/uninstalled`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Shopify-Hmac-Sha256": signWebhookHmac(uninstallBody, "wrong-secret")
+      },
+      body: uninstallBody
+    });
+    assert.equal(badRes.status, 401);
+    assert.equal(badRes.headers.get("x-shopify-retry-invalid-session-request"), null);
+    assert.equal(store.getShop(uninstallShop).accessToken, "shpat_to_be_cleared_on_uninstall");
+
+    const goodRes = await fetch(`${baseUrl}/webhooks/app/uninstalled`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Shopify-Shop-Domain": uninstallShop,
+        "X-Shopify-Hmac-Sha256": signWebhookHmac(uninstallBody, TEST_API_SECRET)
+      },
+      body: uninstallBody
+    });
+    assert.equal(goodRes.status, 200);
+    const body = await goodRes.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.topic, "app/uninstalled");
+    assert.equal(body.shopDomain, uninstallShop);
+
+    const shopAfterUninstall = store.getShop(uninstallShop);
+    assert.ok(shopAfterUninstall, "Shop record should retain metadata until shop/redact");
+    assert.equal(shopAfterUninstall.accessToken, null, "accessToken must be cleared immediately on app/uninstalled");
+    assert.ok(shopAfterUninstall.uninstalledAt, "uninstalledAt timestamp should be recorded");
   });
 });

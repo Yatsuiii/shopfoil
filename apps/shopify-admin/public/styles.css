@@ -1232,6 +1232,14 @@ a:focus-visible {
   margin-bottom: 14px;
 }
 
+.p-pricing-header-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
 .p-pricing-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1285,10 +1293,21 @@ a:focus-visible {
   font-size: 12px;
   line-height: 20px;
   color: var(--p-color-text);
+  flex: 1 1 auto;
 }
 
 .p-pricing-list li {
   margin-bottom: 2px;
+}
+
+.p-pricing-footer {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--p-color-border);
+}
+
+.p-pricing-footer .p-btn {
+  width: 100%;
 }
 
 /* Empty State */

@@ -6,3 +6,6 @@ data/
 *.log
 .DS_Store
 Thumbs.db
+packages/mcp-server/vendor/
+packages/mcp-server/LICENSE
+*.tgz

@@ -1,10 +1,19 @@
 {
-  "name": "@shopfoil/mcp-server",
+  "name": "shopfoil-mcp",
   "mcpName": "io.github.Yatsuiii/shopfoil-mcp",
   "version": "0.1.0",
   "description": "Plan-first Shopify Admin MCP server with dry-run diffs, deterministic guardrails, independent GraphQL read-back verification, and signed Ed25519 receipts.",
   "license": "MIT",
   "author": "Raghav Sharma",
+  "homepage": "https://github.com/Yatsuiii/shopfoil#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Yatsuiii/shopfoil.git",
+    "directory": "packages/mcp-server"
+  },
+  "bugs": {
+    "url": "https://github.com/Yatsuiii/shopfoil/issues"
+  },
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -16,10 +25,16 @@
   "engines": {
     "node": ">=20.0.0"
   },
+  "scripts": {
+    "prepack": "node scripts/stage-vendor.mjs",
+    "postpack": "node scripts/stage-vendor.mjs --clean"
+  },
   "files": [
     "bin/",
     "src/",
-    "index.mjs"
+    "vendor/",
+    "index.mjs",
+    "LICENSE"
   ],
   "keywords": [
     "mcp",

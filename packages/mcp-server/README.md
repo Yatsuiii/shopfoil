@@ -1,4 +1,4 @@
-# @shopfoil/mcp-server
+# shopfoil-mcp
 
 Plan-first Shopify Admin MCP server with pre-write dry-run diffs, deterministic policy guardrails, independent GraphQL read-back verification, signed Ed25519 receipts, and 1-click snapshot rollback.
 
@@ -9,7 +9,7 @@ Zero external runtime dependencies. Requires Node.js >=20.
 Run the stdio MCP server against the built-in Shopify `2026-01` GraphQL simulator (18 SKUs, including `vip-locked` and `flagship-locked` protected items) with no Shopify Partner credentials required:
 
 ```bash
-npx -y @shopfoil/mcp-server --demo
+npx -y shopfoil-mcp --demo
 ```
 
 Optional demo flags:
@@ -22,16 +22,16 @@ Optional demo flags:
 Print copy-paste MCP client configuration snippets without modifying any local files:
 
 ```bash
-npx -y @shopfoil/mcp-server --setup claude-code
-npx -y @shopfoil/mcp-server --setup cursor
-npx -y @shopfoil/mcp-server --setup claude-desktop
+npx -y shopfoil-mcp --setup claude-code
+npx -y shopfoil-mcp --setup cursor
+npx -y shopfoil-mcp --setup claude-desktop
 ```
 
 Pass `--demo` to generate zero-config demo snippets, or add `--write` with a specific target (`claude-code`, `cursor`, or `claude-desktop`) to explicitly write the config file:
 
 ```bash
-npx -y @shopfoil/mcp-server --setup claude-code --demo
-npx -y @shopfoil/mcp-server --setup cursor --demo --write
+npx -y shopfoil-mcp --setup claude-code --demo
+npx -y shopfoil-mcp --setup cursor --demo --write
 ```
 
 ## Connecting to a Live ShopFoil Backend
@@ -41,7 +41,7 @@ Mint a Bearer API token inside your embedded ShopFoil Shopify Admin app, then se
 ```bash
 SHOPFOIL_URL=https://shopfoil.onrender.com \
 SHOPFOIL_TOKEN=sf_your_token_here \
-npx -y @shopfoil/mcp-server
+npx -y shopfoil-mcp
 ```
 
 API tokens can preview plans, commit `ALLOW` plans, verify receipts, and roll back snapshots, but they cannot self-approve `PENDING_APPROVAL` plans. Human approval is enforced in Shopify Admin.

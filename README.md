@@ -22,12 +22,14 @@ No Shopify Partner credentials are required to test the full approval UI, MCP se
 npm run demo
 
 # 2. Run the stdio MCP server in demo mode (for Claude Code / Cursor)
+npx -y shopfoil-mcp --demo
+# Or from a local repo checkout:
 npm run mcp:demo
 
 # 3. Print copy-paste MCP client configuration snippets
-node packages/mcp-server/bin/shopfoil-mcp.mjs --setup claude-code
-node packages/mcp-server/bin/shopfoil-mcp.mjs --setup cursor
-node packages/mcp-server/bin/shopfoil-mcp.mjs --setup claude-desktop
+npx -y shopfoil-mcp --setup claude-code
+npx -y shopfoil-mcp --setup cursor
+npx -y shopfoil-mcp --setup claude-desktop
 
 # 4. Run the test suite
 npm test
@@ -35,7 +37,7 @@ npm test
 
 ## MCP Tools (9)
 
-The `@shopfoil/mcp-server` CLI (`shopfoil-mcp`) speaks JSON-RPC 2.0 over stdio and exposes 9 tools against either the local demo simulator (`--demo`) or a live ShopFoil backend (`SHOPFOIL_URL` + `SHOPFOIL_TOKEN`):
+The `shopfoil-mcp` CLI speaks JSON-RPC 2.0 over stdio and exposes 9 tools against either the local demo simulator (`--demo`) or a live ShopFoil backend (`SHOPFOIL_URL` + `SHOPFOIL_TOKEN`):
 
 | Tool | Purpose |
 | --- | --- |

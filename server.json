@@ -1,7 +1,9 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Yatsuiii/shopfoil-mcp",
-  "description": "Pre-write dry-run diff, deterministic policy guardrails, independent GraphQL read-back verification, and 1-click snapshot rollback for Shopify Admin MCP agents.",
+  "title": "ShopFoil",
+  "description": "Plan-first Shopify Admin MCP with dry-run diffs, guardrails, read-back verification, and rollback.",
+  "websiteUrl": "https://github.com/Yatsuiii/shopfoil",
   "repository": {
     "url": "https://github.com/Yatsuiii/shopfoil",
     "source": "github"
@@ -10,8 +12,10 @@
   "packages": [
     {
       "registryType": "npm",
-      "identifier": "@shopfoil/mcp-server",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "shopfoil-mcp",
       "version": "0.1.0",
+      "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
       },

@@ -9,10 +9,16 @@ import {
 import {
   PLANS,
   buildCspHeader,
+  buildPostAuthRedirectUrl,
   isValidShopDomain,
   verifyAppBridgeSessionToken,
   verifyShopifyOAuthHmac,
 } from "../shopify-admin/auth.mjs";
+import {
+  renderPrivacyPolicyHtml,
+  renderSupportPageHtml,
+  renderTermsOfServiceHtml,
+} from "../shopify-admin/public-pages.mjs";
 import { createAppServer, seedDemoWorkbench } from "../shopify-admin/server.mjs";
 import { createD1Store } from "./d1-store.mjs";
 import { bridgeRequestToHandler, readWebRequestBody } from "./http-shim.mjs";
@@ -21,6 +27,14 @@ import { APP_JS, INDEX_HTML, STYLES_CSS } from "./static-assets.mjs";
 const MAX_BODY_BYTES = 1024 * 1024;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_DEMO_SHOP = "demo-store.myshopify.com";
+const APP_UI_PATHS = new Set(["/", "/index.html", "/snapshots", "/policy", "/connect"]);
+const SESSION_RETRY_HEADERS = Object.freeze({
+  "X-Shopify-Retry-Invalid-Session-Request": "1",
+});
+const PUBLIC_PAGE_HEADERS = Object.freeze({
+  "Content-Type": "text/html; charset=utf-8",
+  "Cache-Control": "public, max-age=300",
+});
 
 function escapeHtmlAttr(value) {
   return String(value)
@@ -133,6 +147,9 @@ function extractWebhookShopDomain(request, rawBodyBuffer) {
       const parsed = JSON.parse(rawBodyBuffer.toString("utf8"));
       if (typeof parsed?.shop_domain === "string" && parsed.shop_domain.trim()) {
         return parsed.shop_domain.trim().toLowerCase();
+      }
+      if (typeof parsed?.myshopify_domain === "string" && parsed.myshopify_domain.trim()) {
+        return parsed.myshopify_domain.trim().toLowerCase();
       }
     } catch {
       // Fall through to header inspection; server.mjs will report JSON/HMAC errors.
@@ -298,11 +315,18 @@ async function handleOAuthCallbackRoute(request, url, config, d1Store, overrides
     installMethod: "oauth_callback",
   });
 
+  const redirectTarget = buildPostAuthRedirectUrl({
+    shop,
+    host: url.searchParams.get("host") || "",
+    shopifyApiKey: config.shopifyApiKey,
+    demoMode: config.demoMode,
+  });
+
   const secureAttr = url.protocol === "https:" ? "; Secure" : "";
   return new Response(null, {
     status: 302,
     headers: {
-      Location: `/?shop=${encodeURIComponent(shop)}&installed=1`,
+      Location: redirectTarget,
       "Set-Cookie": `shopfoil_oauth_state=; Path=/; HttpOnly; SameSite=Lax${secureAttr}; Max-Age=0`,
       "Cache-Control": "no-store",
     },
@@ -326,8 +350,30 @@ export function createWorkerHandler(overrides = {}) {
         const config = resolveRuntimeConfig(env, url);
         const cspHeader = buildCspHeader(shopParam);
 
+        // 0. Public compliance & support HTML pages (unauthenticated, no D1 required)
+        if (method === "GET" && pathname === "/privacy") {
+          return new Response(renderPrivacyPolicyHtml(), {
+            status: 200,
+            headers: PUBLIC_PAGE_HEADERS,
+          });
+        }
+
+        if (method === "GET" && pathname === "/support") {
+          return new Response(renderSupportPageHtml(), {
+            status: 200,
+            headers: PUBLIC_PAGE_HEADERS,
+          });
+        }
+
+        if (method === "GET" && pathname === "/terms") {
+          return new Response(renderTermsOfServiceHtml(), {
+            status: 200,
+            headers: PUBLIC_PAGE_HEADERS,
+          });
+        }
+
         // 1. Embedded Polaris v13 UI static assets (no fs.readFileSync at edge)
-        if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
+        if (method === "GET" && APP_UI_PATHS.has(pathname)) {
           const html = renderIndexHtml(shopParam, config);
           return new Response(html, {
             status: 200,
@@ -497,10 +543,14 @@ export function createWorkerHandler(overrides = {}) {
             });
           }
         } else if (method === "POST" && pathname === "/auth/token-exchange") {
-          return jsonResponse(401, {
-            ok: false,
-            error: "Valid Shopify App Bridge session token is required for token exchange",
-          });
+          return jsonResponse(
+            401,
+            {
+              ok: false,
+              error: "Valid Shopify App Bridge session token is required for token exchange",
+            },
+            SESSION_RETRY_HEADERS,
+          );
         }
 
         // 9. Hydrate persistent Demo Sandbox catalog state from D1 kv_meta

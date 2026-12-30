@@ -9,11 +9,12 @@ export const PLANS = Object.freeze({
     maxStores: 1,
     trialDays: 7,
     billingChannel: "Shopify Managed Pricing",
+    summary: "1 store / core guardrails",
     highlights: Object.freeze([
       "1 Shopify store",
-      "7-day free trial",
-      "Pre-write dry-run diffs & guardrails",
-      "Ed25519 receipts & 1-click rollback"
+      "Core deterministic guardrails & dry-run diffs",
+      "Independent GraphQL read-back verification",
+      "1-click rollback & signed Ed25519 receipts"
     ])
   }),
   pro: Object.freeze({
@@ -24,11 +25,12 @@ export const PLANS = Object.freeze({
     maxStores: 5,
     trialDays: 7,
     billingChannel: "Shopify Managed Pricing",
+    summary: "Multi-agent tokens & approval queue",
     highlights: Object.freeze([
-      "Up to 5 Shopify stores",
-      "7-day free trial",
-      "Multi-agent MCP API tokens",
-      "Approval queue & read-back drift detection"
+      "Everything in Starter",
+      "Multi-agent Store MCP API tokens",
+      "Human approval queue in Shopify Admin",
+      "Read-back drift audit & verification ledger"
     ])
   }),
   agency: Object.freeze({
@@ -39,11 +41,12 @@ export const PLANS = Object.freeze({
     maxStores: 25,
     trialDays: 7,
     billingChannel: "Shopify Managed Pricing",
+    summary: "Agency rollout & signed ledger exports",
     highlights: Object.freeze([
-      "Up to 25 Shopify stores",
-      "7-day free trial",
-      "Per-store guardrail policies",
-      "Exportable Ed25519 audit ledger"
+      "Everything in Pro",
+      "Multi-store agency rollout support",
+      "Custom locked tags & collection guardrails",
+      "Exportable Ed25519 signed audit ledger"
     ])
   })
 });
@@ -329,4 +332,50 @@ export function buildCspHeader(shopDomain) {
     return `frame-ancestors https://${shopDomain.trim().toLowerCase()} https://admin.shopify.com;`;
   }
   return "frame-ancestors https://*.myshopify.com https://admin.shopify.com;";
+}
+
+function decodeShopifyHostParam(hostParam) {
+  if (typeof hostParam !== "string" || hostParam.trim().length === 0) {
+    return null;
+  }
+  const trimmed = hostParam.trim();
+  if (!/^[A-Za-z0-9+/=_-]+$/.test(trimmed)) {
+    return null;
+  }
+  try {
+    const normalized = trimmed.replaceAll("-", "+").replaceAll("_", "/");
+    const decoded = Buffer.from(normalized, "base64").toString("utf8").trim();
+    if (!decoded || /[\r\n\s]/.test(decoded)) {
+      return null;
+    }
+    const candidate = new URL(`https://${decoded.replace(/^https?:\/\//i, "")}`);
+    const hostname = candidate.hostname.toLowerCase();
+    const isAdminHost = hostname === "admin.shopify.com" && candidate.pathname.startsWith("/store/");
+    const isShopAdminHost = isValidShopDomain(hostname) && candidate.pathname.startsWith("/admin");
+    if (!isAdminHost && !isShopAdminHost) {
+      return null;
+    }
+    const cleanPath = candidate.pathname.replace(/\/+$/, "");
+    return `https://${hostname}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
+export function buildPostAuthRedirectUrl({ shop, host, shopifyApiKey, demoMode = false }) {
+  const normalizedShop = String(shop || "").trim().toLowerCase();
+  const apiKey = String(shopifyApiKey || "").trim();
+
+  if (apiKey) {
+    const decodedHostBase = decodeShopifyHostParam(host);
+    if (decodedHostBase) {
+      return `${decodedHostBase}/apps/${encodeURIComponent(apiKey)}`;
+    }
+    if (!demoMode && isValidShopDomain(normalizedShop)) {
+      const storeHandle = normalizedShop.replace(/\.myshopify\.com$/i, "");
+      return `https://admin.shopify.com/store/${encodeURIComponent(storeHandle)}/apps/${encodeURIComponent(apiKey)}`;
+    }
+  }
+
+  return `/?shop=${encodeURIComponent(normalizedShop)}&installed=1`;
 }

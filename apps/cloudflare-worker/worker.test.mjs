@@ -377,9 +377,18 @@ describe("Cloudflare Workers + D1 Deployment Layer", () => {
     });
 
     try {
-      // Unauthenticated /api/overview MUST return 401 in live mode
+      // Unauthenticated /api/overview MUST return 401 with X-Shopify-Retry-Invalid-Session-Request: 1
       const unauthRes = await liveWorker.fetch(new Request(`${WORKER_ORIGIN}/api/overview`), env);
       assert.equal(unauthRes.status, 401);
+      assert.equal(unauthRes.headers.get("x-shopify-retry-invalid-session-request"), "1");
+
+      // Unauthenticated /auth/token-exchange MUST return 401 with X-Shopify-Retry-Invalid-Session-Request: 1
+      const unauthExchangeRes = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/auth/token-exchange`, { method: "POST" }),
+        env,
+      );
+      assert.equal(unauthExchangeRes.status, 401);
+      assert.equal(unauthExchangeRes.headers.get("x-shopify-retry-invalid-session-request"), "1");
 
       // Durable OAuth install + callback flow
       const oauthShop = "oauth-store.myshopify.com";
@@ -409,7 +418,10 @@ describe("Cloudflare Workers + D1 Deployment Layer", () => {
         env,
       );
       assert.equal(cbRes.status, 302);
-      assert.equal(cbRes.headers.get("location"), `/?shop=${encodeURIComponent(oauthShop)}&installed=1`);
+      assert.equal(
+        cbRes.headers.get("location"),
+        `https://admin.shopify.com/store/oauth-store/apps/${TEST_API_KEY}`,
+      );
 
       // Replay of same OAuth callback MUST fail with 403 (state nonce consumed in D1)
       const replayRes = await liveWorker.fetch(
@@ -526,6 +538,141 @@ describe("Cloudflare Workers + D1 Deployment Layer", () => {
         env,
       );
       assert.equal(tokenOverviewAfter.status, 401);
+      assert.equal(tokenOverviewAfter.headers.get("x-shopify-retry-invalid-session-request"), "1");
+    } finally {
+      d1.close();
+    }
+  });
+
+  test("4. Worker public pages (/privacy, /support, /terms), UI path routes, OAuth host redirect, and app/uninstalled reinstall flow", async () => {
+    const d1 = createMockD1Binding();
+    let managedExchangeCount = 0;
+    const liveWorker = createWorkerHandler({
+      async oauthTokenExchangeImpl({ shop, code }) {
+        return {
+          access_token: `shpat_oauth_${shop}_${code}`,
+          scope: REQUIRED_SCOPES.join(","),
+        };
+      },
+      async managedTokenExchangeImpl({ shopDomain }) {
+        managedExchangeCount += 1;
+        return {
+          access_token: `shpat_managed_${shopDomain}_v${managedExchangeCount}`,
+          scope: REQUIRED_SCOPES.join(","),
+        };
+      },
+    });
+
+    const env = {
+      SHOPFOIL_DB: d1,
+      SHOPIFY_API_KEY: TEST_API_KEY,
+      SHOPIFY_API_SECRET: TEST_API_SECRET,
+      SHOPIFY_APP_URL: WORKER_ORIGIN,
+    };
+
+    try {
+      // Public legal/support pages work unauthenticated even without D1 binding
+      for (const [pagePath, expectedRe] of [
+        ["/privacy", /350 Sansome St/],
+        ["/support", /support@agentreceipts\.tech/],
+        ["/terms", /Shopify Managed Pricing/],
+      ]) {
+        const res = await liveWorker.fetch(new Request(`${WORKER_ORIGIN}${pagePath}`), {});
+        assert.equal(res.status, 200, `${pagePath} must return 200`);
+        assert.match(res.headers.get("content-type") || "", /text\/html;\s*charset=utf-8/i);
+        assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+        assert.match(await res.text(), expectedRe);
+      }
+
+      // App Bridge UI path routes serve embedded index.html with injected api key & CSP
+      const shop = "nav-paths.myshopify.com";
+      for (const uiPath of ["/snapshots", "/policy", "/connect"]) {
+        const res = await liveWorker.fetch(
+          new Request(`${WORKER_ORIGIN}${uiPath}?shop=${encodeURIComponent(shop)}`),
+          env,
+        );
+        assert.equal(res.status, 200, `${uiPath} must return 200`);
+        assert.equal(
+          res.headers.get("content-security-policy"),
+          `frame-ancestors https://${shop} https://admin.shopify.com;`,
+        );
+        const html = await res.text();
+        assert.match(html, new RegExp(`content="${TEST_API_KEY}"`));
+        assert.match(html, /href="\/snapshots"/);
+      }
+
+      // OAuth callback preserves decoded Shopify Admin host param
+      const installRes = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/auth/install?shop=${encodeURIComponent(shop)}`),
+        env,
+      );
+      const stateNonce = new URL(installRes.headers.get("location")).searchParams.get("state");
+      const encodedHost = Buffer.from("admin.shopify.com/store/nav-paths", "utf8").toString("base64");
+      const cbParams = {
+        code: "host_code_1",
+        host: encodedHost,
+        shop,
+        state: stateNonce,
+        timestamp: String(Math.floor(Date.now() / 1000)),
+      };
+      const hmac = signOAuthQuery(cbParams, TEST_API_SECRET);
+      const cbQuery = new URLSearchParams({ ...cbParams, hmac });
+      const cbRes = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/auth/callback?${cbQuery.toString()}`, {
+          headers: { Cookie: `shopfoil_oauth_state=${encodeURIComponent(stateNonce)}` },
+        }),
+        env,
+      );
+      assert.equal(cbRes.status, 302);
+      assert.equal(
+        cbRes.headers.get("location"),
+        `https://admin.shopify.com/store/nav-paths/apps/${TEST_API_KEY}`,
+      );
+
+      // Uninstall clears accessToken in D1; reinstall immediately triggers fresh Managed Token Exchange
+      const uninstallRaw = Buffer.from(JSON.stringify({ myshopify_domain: shop }), "utf8");
+      const badUninstallRes = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/webhooks/app/uninstalled`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Shopify-Hmac-Sha256": signWebhookHmac(uninstallRaw, "bad-secret"),
+          },
+          body: uninstallRaw,
+        }),
+        env,
+      );
+      assert.equal(badUninstallRes.status, 401);
+      assert.equal(badUninstallRes.headers.get("x-shopify-retry-invalid-session-request"), null);
+
+      const okUninstallRes = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/webhooks/app/uninstalled`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Shopify-Shop-Domain": shop,
+            "X-Shopify-Hmac-Sha256": signWebhookHmac(uninstallRaw, TEST_API_SECRET),
+          },
+          body: uninstallRaw,
+        }),
+        env,
+      );
+      assert.equal(okUninstallRes.status, 200);
+
+      const d1Store = createD1Store(d1);
+      assert.equal((await d1Store.getShop(shop)).accessToken, null);
+
+      // Reinstall via App Bridge JWT immediately runs managed token exchange and saves v1 token
+      const reinstallJwt = makeAppBridgeJwt(shop);
+      const overviewAfterReinstall = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/api/overview`, {
+          headers: { Authorization: `Bearer ${reinstallJwt}` },
+        }),
+        env,
+      );
+      assert.equal(overviewAfterReinstall.status, 200);
+      assert.equal(managedExchangeCount, 1);
+      assert.equal((await d1Store.getShop(shop)).accessToken, `shpat_managed_${shop}_v1`);
     } finally {
       d1.close();
     }

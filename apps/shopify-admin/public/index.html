@@ -13,11 +13,11 @@
 </head>
 <body>
   <!-- Native Shopify App Bridge sidebar navigation (hidden outside Shopify Admin iframe) -->
-  <ui-nav-menu class="app-bridge-nav" aria-hidden="true">
-    <a href="#approvals" rel="home" data-nav-tab="approvals">Approvals &amp; Dry-Run Diffs</a>
-    <a href="#snapshots" data-nav-tab="snapshots">Snapshots &amp; 1-Click Rollback</a>
-    <a href="#policy" data-nav-tab="policy">Store Guardrails</a>
-    <a href="#connect" data-nav-tab="connect">Connect Claude Code / Cursor</a>
+  <ui-nav-menu class="app-bridge-nav">
+    <a href="/" rel="home" data-nav-tab="approvals">Approvals &amp; Dry-Run Diffs</a>
+    <a href="/snapshots" data-nav-tab="snapshots">Snapshots &amp; 1-Click Rollback</a>
+    <a href="/policy" data-nav-tab="policy">Store Guardrails</a>
+    <a href="/connect" data-nav-tab="connect">Connect Claude Code / Cursor</a>
   </ui-nav-menu>
 
   <!-- Polaris Contextual Save Bar (visible when Store Guardrails form has unsaved edits) -->
@@ -512,10 +512,14 @@
 
           <!-- Section 3: Shopify Managed Pricing -->
           <div class="p-pricing-section">
-            <div class="p-pricing-header">
-              <h2 class="p-section-title">Shopify Managed Pricing</h2>
-              <p class="p-section-desc">Flat monthly tiers billed natively through Shopify. Every plan includes a 7-day free trial.</p>
+            <div class="p-pricing-header p-pricing-header-row">
+              <div>
+                <h2 class="p-section-title">Shopify Managed Pricing</h2>
+                <p class="p-section-desc">Flat monthly tiers billed natively through Shopify. Every plan includes a 7-day free trial.</p>
+              </div>
+              <button type="button" id="btn-manage-billing" class="p-btn p-btn-secondary hidden">Manage billing</button>
             </div>
+            <div id="billing-status-banner" class="p-banner p-banner-info hidden" role="status"></div>
             <div id="pricing-grid" class="p-pricing-grid"></div>
           </div>
         </div>

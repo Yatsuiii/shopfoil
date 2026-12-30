@@ -21,16 +21,30 @@ import {
 import {
   PLANS,
   buildCspHeader,
+  buildPostAuthRedirectUrl,
   isValidShopDomain,
   verifyAppBridgeSessionToken,
   verifyShopifyOAuthHmac,
   verifyShopifyWebhookHmac
 } from "./auth.mjs";
+import {
+  renderPrivacyPolicyHtml,
+  renderSupportPageHtml,
+  renderTermsOfServiceHtml
+} from "./public-pages.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_BODY_BYTES = 1024 * 1024;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const APP_UI_PATHS = new Set(["/", "/index.html", "/snapshots", "/policy", "/connect"]);
+const SESSION_RETRY_HEADERS = Object.freeze({
+  "X-Shopify-Retry-Invalid-Session-Request": "1"
+});
+const PUBLIC_PAGE_HEADERS = Object.freeze({
+  "Content-Type": "text/html; charset=utf-8",
+  "Cache-Control": "public, max-age=300"
+});
 const VALID_FAULT_MODES = new Set([null, "silent_price_drift", "partial_user_error", "throttle_once"]);
 const ACTIVE_SUBSCRIPTIONS_QUERY = `
   query ShopFoilActiveSubscriptions {
@@ -727,11 +741,28 @@ export function createAppServer(options = {}) {
 
     const payload = parseJsonBuffer(rawBody);
     const shopDomain =
-      typeof payload?.shop_domain === "string"
-        ? payload.shop_domain.toLowerCase()
-        : typeof req.headers["x-shopify-shop-domain"] === "string"
-          ? req.headers["x-shopify-shop-domain"].toLowerCase()
-          : null;
+      typeof payload?.shop_domain === "string" && payload.shop_domain.trim().length > 0
+        ? payload.shop_domain.trim().toLowerCase()
+        : typeof payload?.myshopify_domain === "string" && payload.myshopify_domain.trim().length > 0
+          ? payload.myshopify_domain.trim().toLowerCase()
+          : typeof req.headers["x-shopify-shop-domain"] === "string" &&
+              req.headers["x-shopify-shop-domain"].trim().length > 0
+            ? req.headers["x-shopify-shop-domain"].trim().toLowerCase()
+            : null;
+
+    if (topic === "app/uninstalled" && shopDomain) {
+      if (typeof store.clearShopAccessToken === "function") {
+        await Promise.resolve(store.clearShopAccessToken(shopDomain));
+      } else if (typeof store.upsertShop === "function") {
+        await Promise.resolve(
+          store.upsertShop({
+            shopDomain,
+            accessToken: null,
+            uninstalledAt: new Date().toISOString()
+          })
+        );
+      }
+    }
 
     if (topic === "shop/redact" && shopDomain) {
       if (typeof store.deleteShopData === "function") {
@@ -864,8 +895,15 @@ export function createAppServer(options = {}) {
       })
     );
 
+    const redirectTarget = buildPostAuthRedirectUrl({
+      shop,
+      host: url.searchParams.get("host") || "",
+      shopifyApiKey,
+      demoMode
+    });
+
     res.writeHead(302, {
-      Location: `/?shop=${encodeURIComponent(shop)}&installed=1`,
+      Location: redirectTarget,
       "Set-Cookie": "shopfoil_oauth_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
     });
     res.end();
@@ -931,8 +969,27 @@ export function createAppServer(options = {}) {
       const shopParam = url.searchParams.get("shop") || "";
       const cspHeader = buildCspHeader(shopParam);
 
+      // Public compliance & support HTML pages (unauthenticated, Shopify App Store listing URLs)
+      if (method === "GET" && pathname === "/privacy") {
+        res.writeHead(200, PUBLIC_PAGE_HEADERS);
+        res.end(renderPrivacyPolicyHtml());
+        return;
+      }
+
+      if (method === "GET" && pathname === "/support") {
+        res.writeHead(200, PUBLIC_PAGE_HEADERS);
+        res.end(renderSupportPageHtml());
+        return;
+      }
+
+      if (method === "GET" && pathname === "/terms") {
+        res.writeHead(200, PUBLIC_PAGE_HEADERS);
+        res.end(renderTermsOfServiceHtml());
+        return;
+      }
+
       // Static frontend assets with Shopify frame-ancestors CSP
-      if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
+      if (method === "GET" && APP_UI_PATHS.has(pathname)) {
         const html = renderIndexHtml(shopParam);
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
@@ -989,7 +1046,11 @@ export function createAppServer(options = {}) {
         return;
       }
 
-      // Mandatory GDPR compliance webhooks
+      // App lifecycle & mandatory GDPR compliance webhooks
+      if (method === "POST" && pathname === "/webhooks/app/uninstalled") {
+        await handleWebhook(req, res, "app/uninstalled");
+        return;
+      }
       if (method === "POST" && pathname === "/webhooks/customers/data_request") {
         await handleWebhook(req, res, "customers/data_request");
         return;
@@ -1007,7 +1068,13 @@ export function createAppServer(options = {}) {
       if (pathname.startsWith("/api/")) {
         const auth = await authenticateApiRequest(req);
         if (!auth.authenticated) {
-          sendJson(res, auth.statusCode || 401, { ok: false, error: auth.error });
+          const statusCode = auth.statusCode || 401;
+          sendJson(
+            res,
+            statusCode,
+            { ok: false, error: auth.error },
+            statusCode === 401 ? SESSION_RETRY_HEADERS : {}
+          );
           return;
         }
         const shopDomain = auth.shopDomain;

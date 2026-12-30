@@ -2,6 +2,7 @@ const boot = window.__SHOPFOIL_BOOT__ || {};
 
 const state = {
   overview: null,
+  billing: null,
   catalogVariants: [],
   activeTab: "approvals",
   planFilter: "ALL",
@@ -16,6 +17,31 @@ const state = {
   policyBaseline: null,
   policyDirty: false
 };
+
+const TAB_TO_PATH = {
+  approvals: "/",
+  snapshots: "/snapshots",
+  policy: "/policy",
+  connect: "/connect"
+};
+
+function pathToTab(pathname, hash = "") {
+  const cleanPath = String(pathname || "/").replace(/\/+$/, "") || "/";
+  if (cleanPath === "/snapshots") {
+    return "snapshots";
+  }
+  if (cleanPath === "/policy") {
+    return "policy";
+  }
+  if (cleanPath === "/connect") {
+    return "connect";
+  }
+  const cleanHash = String(hash || "").replace(/^#/, "").trim().toLowerCase();
+  if (cleanHash && Object.prototype.hasOwnProperty.call(TAB_TO_PATH, cleanHash)) {
+    return cleanHash;
+  }
+  return "approvals";
+}
 
 const TAB_HEADER_META = {
   approvals: {
@@ -174,7 +200,7 @@ async function getAuthHeaders() {
   return headers;
 }
 
-async function apiRequest(method, url, body) {
+async function apiRequest(method, url, body, { retried = false } = {}) {
   const headers = await getAuthHeaders();
   const init = { method, headers };
   if (body !== undefined) {
@@ -182,6 +208,15 @@ async function apiRequest(method, url, body) {
     init.body = JSON.stringify(body);
   }
   const res = await fetch(url, init);
+  if (
+    res.status === 401 &&
+    !retried &&
+    res.headers.get("X-Shopify-Retry-Invalid-Session-Request") === "1" &&
+    window.shopify &&
+    typeof window.shopify.idToken === "function"
+  ) {
+    return apiRequest(method, url, body, { retried: true });
+  }
   const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
   return { status: res.status, ok: res.ok, data };
 }
@@ -819,14 +854,14 @@ function renderTokensAndSetup() {
   const cliEl = document.getElementById("snippet-cli");
   const jsonEl = document.getElementById("snippet-json");
   if (cliEl) {
-    cliEl.textContent = `npx @shopfoil/mcp-server --setup ${client}`;
+    cliEl.textContent = `npx shopfoil-mcp --setup ${client}`;
   }
   if (jsonEl) {
     const configObj = {
       mcpServers: {
         shopfoil: {
           command: "npx",
-          args: ["-y", "@shopfoil/mcp-server"],
+          args: ["-y", "shopfoil-mcp"],
           env: {
             SHOPFOIL_URL: origin,
             SHOPFOIL_TOKEN: tokenPlaceholder
@@ -837,28 +872,101 @@ function renderTokensAndSetup() {
     jsonEl.textContent = JSON.stringify(configObj, null, 2);
   }
 
+  const billing = state.billing;
+  const pricingUrl = billing?.pricingUrl || null;
+  const activeSubs = Array.isArray(billing?.activeSubscriptions)
+    ? billing.activeSubscriptions.filter((s) => s?.status === "ACTIVE")
+    : [];
+  const activeSubNames = new Set(activeSubs.map((s) => String(s?.name || "").trim().toLowerCase()));
+  const manageBtn = document.getElementById("btn-manage-billing");
+  const billingBanner = document.getElementById("billing-status-banner");
+
+  if (manageBtn) {
+    if (pricingUrl) {
+      manageBtn.classList.remove("hidden");
+      manageBtn.textContent = billing?.active ? "Manage billing" : "Choose plan";
+    } else {
+      manageBtn.classList.add("hidden");
+    }
+  }
+
+  if (billingBanner) {
+    if (billing) {
+      billingBanner.classList.remove("hidden");
+      if (billing.mode === "demo") {
+        billingBanner.className = "p-banner p-banner-info";
+        billingBanner.innerHTML = `<div class="p-banner-body"><strong>Sandbox billing preview:</strong> Pro (Demo) active. In live Shopify stores, plans are billed natively through Shopify Managed Pricing with a 7-day free trial.</div>`;
+      } else if (billing.active) {
+        const names = activeSubs.map((s) => s.name).filter(Boolean).join(", ") || "Active subscription";
+        const trialNote = activeSubs.some((s) => Number(s.trialDays) > 0) ? " (includes 7-day free trial)" : "";
+        billingBanner.className = "p-banner p-banner-success";
+        billingBanner.innerHTML = `
+          <div class="p-banner-body">
+            <strong>Active Shopify Managed Pricing plan:</strong> ${escapeHtml(names)}${escapeHtml(trialNote)}.
+          </div>
+          ${pricingUrl ? `<div class="p-banner-actions"><button type="button" class="p-btn p-btn-secondary p-btn-sm" data-action="open-pricing">Manage billing</button></div>` : ""}
+        `;
+      } else {
+        billingBanner.className = "p-banner p-banner-warning";
+        billingBanner.innerHTML = `
+          <div class="p-banner-body">
+            <strong>No active subscription found.</strong> Start a 7-day free trial in Shopify Managed Pricing to enable ongoing store protection.
+          </div>
+          ${pricingUrl ? `<div class="p-banner-actions"><button type="button" class="p-btn p-btn-primary p-btn-sm" data-action="open-pricing">Choose plan</button></div>` : ""}
+        `;
+      }
+    } else {
+      billingBanner.classList.add("hidden");
+    }
+  }
+
   const pricingGrid = document.getElementById("pricing-grid");
-  const plansObj = ov.pricingPlans || boot.plans || {};
+  const plansObj = billing?.plans || ov.pricingPlans || boot.plans || {};
   const planList = Object.values(plansObj);
   if (pricingGrid && planList.length > 0) {
     pricingGrid.innerHTML = planList
       .map((p) => {
         const isPro = p.id === "pro";
+        const isCurrent =
+          billing?.mode === "live" &&
+          activeSubNames.has(String(p.name || "").trim().toLowerCase());
+        const ctaLabel = isCurrent
+          ? "Current plan"
+          : pricingUrl
+            ? "Choose plan (7-day trial)"
+            : "Sandbox preview";
+        const ctaClass = isCurrent
+          ? "p-btn p-btn-secondary p-btn-sm"
+          : isPro
+            ? "p-btn p-btn-primary p-btn-sm"
+            : "p-btn p-btn-secondary p-btn-sm";
         return `
           <div class="p-pricing-card ${isPro ? "p-pricing-card-featured" : ""}">
             <div class="p-pricing-top">
               <span class="p-pricing-name">${escapeHtml(p.name)}</span>
-              ${isPro ? `<span class="p-badge p-badge-info">Most popular</span>` : `<span class="p-badge p-badge-neutral">${escapeHtml(p.trialDays)}-day trial</span>`}
+              ${isCurrent ? `<span class="p-badge p-badge-success">Active</span>` : isPro ? `<span class="p-badge p-badge-info">Most popular</span>` : `<span class="p-badge p-badge-neutral">${escapeHtml(p.trialDays)}-day trial</span>`}
             </div>
             <div class="p-pricing-price mono">${escapeHtml(p.priceLabel)}</div>
-            <div class="p-pricing-meta">${escapeHtml(p.maxStores)} Shopify store(s) / ${escapeHtml(p.trialDays)}-day free trial</div>
+            <div class="p-pricing-meta">${escapeHtml(p.summary || `${p.trialDays}-day free trial via Shopify Managed Pricing`)}</div>
             <ul class="p-pricing-list">
               ${(p.highlights || []).map((h) => `<li>${escapeHtml(h)}</li>`).join("")}
             </ul>
+            <div class="p-pricing-footer">
+              <button type="button" class="${ctaClass}" data-action="open-pricing" ${isCurrent ? "disabled" : ""}>${escapeHtml(ctaLabel)}</button>
+            </div>
           </div>`;
       })
       .join("");
   }
+}
+
+function openShopifyPricing() {
+  const pricingUrl = state.billing?.pricingUrl;
+  if (pricingUrl) {
+    window.open(pricingUrl, "_top");
+    return;
+  }
+  showToast("Sandbox mode active: Shopify Managed Pricing opens inside a live Shopify Admin store.", "ok");
 }
 
 function renderAll(forcePolicyReset = false) {
@@ -870,12 +978,18 @@ function renderAll(forcePolicyReset = false) {
 }
 
 async function refreshData(forcePolicyReset = false) {
-  const res = await apiRequest("GET", "/api/overview");
+  const [res, billingRes] = await Promise.all([
+    apiRequest("GET", "/api/overview"),
+    apiRequest("GET", "/api/billing")
+  ]);
   if (!res.ok) {
     showToast(res.data?.error || "Failed to load ShopFoil overview", "err");
     return;
   }
   state.overview = res.data;
+  if (billingRes.ok && billingRes.data) {
+    state.billing = billingRes.data;
+  }
 
   if (state.overview.mode === "demo") {
     const cat = await apiRequest("GET", "/api/demo/catalog");
@@ -974,11 +1088,23 @@ function syncFilterChips() {
   });
 }
 
-function switchTab(tabName) {
+function switchTab(tabName, { pushHistory = true } = {}) {
   if (!TAB_HEADER_META[tabName]) {
     return;
   }
   state.activeTab = tabName;
+
+  if (pushHistory && window.history && typeof window.history.pushState === "function") {
+    const targetPath = TAB_TO_PATH[tabName] || "/";
+    const currentPath = window.location.pathname.replace(/\/+$/, "") || "/";
+    if (currentPath !== targetPath) {
+      try {
+        window.history.pushState({ tab: tabName }, "", `${targetPath}${window.location.search || ""}`);
+      } catch {
+        // Ignore History API restrictions in sandboxed environments
+      }
+    }
+  }
 
   const meta = TAB_HEADER_META[tabName];
   const titleEl = document.getElementById("page-title");
@@ -1173,6 +1299,11 @@ async function handleActionClick(target) {
     return;
   }
 
+  if (action === "open-pricing") {
+    openShopifyPricing();
+    return;
+  }
+
   if (action === "revoke-token") {
     const tokenId = target.dataset.tokenId;
     target.disabled = true;
@@ -1197,6 +1328,12 @@ function bindEvents() {
       e.preventDefault();
       switchTab(link.dataset.navTab);
     });
+  });
+
+  document.getElementById("btn-manage-billing")?.addEventListener("click", openShopifyPricing);
+
+  window.addEventListener("popstate", () => {
+    switchTab(pathToTab(window.location.pathname, window.location.hash), { pushHistory: false });
   });
 
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
@@ -1399,4 +1536,5 @@ function bindEvents() {
 }
 
 bindEvents();
+switchTab(pathToTab(window.location.pathname, window.location.hash), { pushHistory: false });
 refreshData(true);

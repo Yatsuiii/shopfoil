@@ -111,6 +111,23 @@ export function createMemoryStore({ persistPath } = {}) {
       return clone(next);
     },
 
+    clearShopAccessToken(shopDomain) {
+      const domain = normalizeDomain(shopDomain);
+      const existing = state.shops[domain];
+      if (!existing) {
+        return { cleared: false, shopDomain: domain };
+      }
+      const now = new Date().toISOString();
+      state.shops[domain] = {
+        ...existing,
+        accessToken: null,
+        uninstalledAt: now,
+        updatedAt: now,
+      };
+      persist();
+      return { cleared: true, shopDomain: domain, uninstalledAt: now };
+    },
+
     getPolicy(shopDomain) {
       const key = normalizeDomain(shopDomain);
       return state.policies[key] ? clone(state.policies[key]) : null;

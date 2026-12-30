@@ -223,6 +223,23 @@ export function createD1Store(d1Binding) {
     return clone(next);
   }
 
+  async function clearShopAccessToken(shopDomain) {
+    const domain = normalizeDomain(shopDomain);
+    const existing = await getShop(domain);
+    if (!existing) {
+      return { cleared: false, shopDomain: domain };
+    }
+    const now = new Date().toISOString();
+    const next = {
+      ...existing,
+      accessToken: null,
+      uninstalledAt: now,
+      updatedAt: now,
+    };
+    await prepareShopUpsert(d1Binding, domain, next).run();
+    return { cleared: true, shopDomain: domain, uninstalledAt: now };
+  }
+
   async function getPolicy(shopDomain) {
     const domain = normalizeDomain(shopDomain);
     const row = await d1Binding
@@ -641,6 +658,23 @@ export function createD1Store(d1Binding) {
         return clone(next);
       },
 
+      clearShopAccessToken(domainInput) {
+        const domain = normalizeDomain(domainInput);
+        const existing = state.shops[domain];
+        if (!existing) {
+          return { cleared: false, shopDomain: domain };
+        }
+        const now = new Date().toISOString();
+        state.shops[domain] = {
+          ...existing,
+          accessToken: null,
+          uninstalledAt: now,
+          updatedAt: now,
+        };
+        dirtyShops.add(domain);
+        return { cleared: true, shopDomain: domain, uninstalledAt: now };
+      },
+
       getPolicy(domainInput) {
         const key = normalizeDomain(domainInput);
         return state.policies[key] ? clone(state.policies[key]) : null;
@@ -967,6 +1001,7 @@ export function createD1Store(d1Binding) {
   return {
     getShop,
     upsertShop,
+    clearShopAccessToken,
     getPolicy,
     setPolicy,
     savePlan,

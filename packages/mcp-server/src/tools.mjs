@@ -1004,6 +1004,17 @@ export async function executeTool(backend, toolName, rawArgs = {}) {
   }
 }
 
+async function importWithFallback(primarySpecifier, fallbackSpecifier) {
+  try {
+    return await import(primarySpecifier);
+  } catch (err) {
+    if (err && (err.code === "ERR_MODULE_NOT_FOUND" || err.code === "ENOENT")) {
+      return import(fallbackSpecifier);
+    }
+    throw err;
+  }
+}
+
 export function createLocalBackend(options = {}) {
   const defaultShop = options.shopDomain || DEFAULT_DEMO_SHOP;
   let contextPromise = null;
@@ -1022,8 +1033,11 @@ export function createLocalBackend(options = {}) {
     if (!contextPromise) {
       contextPromise = (async () => {
         const [core, shopify] = await Promise.all([
-          import("../../core/index.mjs"),
-          import("../../shopify-graphql/index.mjs")
+          importWithFallback("../vendor/core/index.mjs", "../../core/index.mjs"),
+          importWithFallback(
+            "../vendor/shopify-graphql/index.mjs",
+            "../../shopify-graphql/index.mjs"
+          )
         ]);
 
         const store =
