@@ -10,7 +10,7 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --test tests/*.test.mjs apps/cloudflare-worker/worker.test.mjs",
     "start": "node apps/shopify-admin/server.mjs",
     "demo": "node apps/shopify-admin/server.mjs --demo",
     "mcp": "node packages/mcp-server/bin/shopfoil-mcp.mjs",

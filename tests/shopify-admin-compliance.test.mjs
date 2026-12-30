@@ -587,4 +587,165 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
     assert.deepEqual(winPathHits, [], `Found hardcoded Windows user path in files: ${winPathHits.join(", ")}`);
     assert.deepEqual(restHits, [], `Found deprecated Shopify REST endpoint in files: ${restHits.join(", ")}`);
   });
+
+  test("7. Managed Installation Token Exchange auto-provisions offline token and GET /api/billing returns live Managed Pricing status", async () => {
+    const freshShop = "northwind-goods.myshopify.com";
+    const managedStore = createMemoryStore();
+    assert.equal(managedStore.getShop(freshShop), null);
+
+    const tokenExchangeCalls = [];
+    const tokenExchangeImpl = async (reqArgs) => {
+      tokenExchangeCalls.push(reqArgs);
+      return {
+        access_token: "shpat_exchanged_offline_9981",
+        scope: REQUIRED_SCOPES.join(",")
+      };
+    };
+
+    const billingGraphqlCalls = [];
+    const graphqlFetchImpl = async (url, init = {}) => {
+      const parsedBody = JSON.parse(String(init.body || "{}"));
+      billingGraphqlCalls.push({
+        url: String(url),
+        headers: init.headers || {},
+        body: parsedBody
+      });
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        async json() {
+          return {
+            data: {
+              currentAppInstallation: {
+                activeSubscriptions: [
+                  {
+                    id: "gid://shopify/AppSubscription/4201",
+                    name: "Pro",
+                    status: "ACTIVE",
+                    test: false,
+                    currentPeriodEnd: "2027-01-30T00:00:00Z",
+                    trialDays: 7
+                  }
+                ]
+              }
+            }
+          };
+        },
+        async text() {
+          return "";
+        }
+      };
+    };
+
+    const managedServer = createAppServer({
+      store: managedStore,
+      tokenExchangeImpl,
+      graphqlFetchImpl,
+      config: {
+        demoMode: false,
+        shopifyApiKey: TEST_API_KEY,
+        shopifyApiSecret: TEST_API_SECRET
+      }
+    });
+
+    const demoServer = createAppServer({
+      config: {
+        demoMode: true
+      }
+    });
+
+    try {
+      const startedManaged = await managedServer.start(0);
+      const startedDemo = await demoServer.start(0);
+      assert.equal(managedServer.state.shopifyAppHandle, "shopfoil");
+
+      const freshJwt = makeAppBridgeJwt({
+        iss: `https://${freshShop}/admin`,
+        dest: `https://${freshShop}`
+      });
+
+      // (a) Brand-new shop with ONLY a valid App Bridge HS256 JWT (no prior /auth/callback)
+      const overviewRes = await fetch(`${startedManaged.url}/api/overview`, {
+        headers: { Authorization: `Bearer ${freshJwt}` }
+      });
+      assert.equal(overviewRes.status, 200);
+      const overview = await overviewRes.json();
+      assert.equal(overview.ok, true);
+      assert.equal(overview.mode, "live");
+      assert.equal(overview.shopDomain, freshShop);
+
+      assert.equal(tokenExchangeCalls.length, 1);
+      assert.equal(
+        tokenExchangeCalls[0].endpoint,
+        `https://${freshShop}/admin/oauth/access_token`
+      );
+      assert.deepEqual(tokenExchangeCalls[0].body, {
+        client_id: TEST_API_KEY,
+        client_secret: TEST_API_SECRET,
+        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+        subject_token: freshJwt,
+        subject_token_type: "urn:ietf:params:oauth:token-type:id-token",
+        requested_token_type: "urn:shopify:params:oauth:token-type:offline-access-token"
+      });
+
+      const persistedShop = managedStore.getShop(freshShop);
+      assert.ok(persistedShop, "Shop record must be persisted after managed token exchange");
+      assert.equal(persistedShop.shopDomain, freshShop);
+      assert.equal(persistedShop.accessToken, "shpat_exchanged_offline_9981");
+      assert.equal(persistedShop.scope, REQUIRED_SCOPES.join(","));
+      assert.ok(typeof persistedShop.installedAt === "string" && persistedShop.installedAt.length > 0);
+
+      // (b) Live GET /api/billing reuses persisted offline token and queries GraphQL 2026-01
+      const billingRes = await fetch(`${startedManaged.url}/api/billing`, {
+        headers: { Authorization: `Bearer ${freshJwt}` }
+      });
+      assert.equal(billingRes.status, 200);
+      const billing = await billingRes.json();
+
+      assert.equal(tokenExchangeCalls.length, 1, "Subsequent requests must reuse persisted offline token");
+      assert.equal(billing.ok, true);
+      assert.equal(billing.mode, "live");
+      assert.equal(billing.managedPricing, true);
+      assert.equal(billing.active, true);
+      assert.equal(billing.activeSubscriptions.length, 1);
+      assert.equal(billing.activeSubscriptions[0].name, "Pro");
+      assert.equal(billing.activeSubscriptions[0].status, "ACTIVE");
+      assert.equal(
+        billing.pricingUrl,
+        "https://admin.shopify.com/store/northwind-goods/charges/shopfoil/pricing_plans"
+      );
+      assert.equal(billing.plans.pro.priceUsdMonthly, 49);
+
+      assert.equal(billingGraphqlCalls.length, 1);
+      assert.equal(
+        billingGraphqlCalls[0].url,
+        `https://${freshShop}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`
+      );
+      assert.equal(
+        billingGraphqlCalls[0].headers["X-Shopify-Access-Token"],
+        "shpat_exchanged_offline_9981"
+      );
+      assert.match(billingGraphqlCalls[0].body.query, /ShopFoilActiveSubscriptions/);
+      assert.match(billingGraphqlCalls[0].body.query, /currentAppInstallation/);
+      assert.match(billingGraphqlCalls[0].body.query, /activeSubscriptions/);
+
+      // Demo mode GET /api/billing returns deterministic demo subscription status
+      const demoBillingRes = await fetch(`${startedDemo.url}/api/billing`);
+      assert.equal(demoBillingRes.status, 200);
+      const demoBilling = await demoBillingRes.json();
+      assert.equal(demoBilling.ok, true);
+      assert.equal(demoBilling.mode, "demo");
+      assert.equal(demoBilling.managedPricing, true);
+      assert.equal(demoBilling.active, true);
+      assert.deepEqual(demoBilling.activeSubscriptions, [
+        { name: "Pro (Demo)", status: "ACTIVE", test: true }
+      ]);
+      assert.equal(demoBilling.pricingUrl, null);
+      assert.equal(demoBilling.plans.starter.priceUsdMonthly, 19);
+    } finally {
+      await managedServer.close();
+      await demoServer.close();
+    }
+  });
 });

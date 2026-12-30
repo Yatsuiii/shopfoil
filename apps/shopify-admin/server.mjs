@@ -32,6 +32,20 @@ const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_BODY_BYTES = 1024 * 1024;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const VALID_FAULT_MODES = new Set([null, "silent_price_drift", "partial_user_error", "throttle_once"]);
+const ACTIVE_SUBSCRIPTIONS_QUERY = `
+  query ShopFoilActiveSubscriptions {
+    currentAppInstallation {
+      activeSubscriptions {
+        id
+        name
+        status
+        test
+        currentPeriodEnd
+        trialDays
+      }
+    }
+  }
+`;
 
 function escapeHtmlAttr(value) {
   return String(value)
@@ -450,9 +464,35 @@ export function createAppServer(options = {}) {
   const appUrl = String(
     rawConfig.appUrl || process.env.SHOPIFY_APP_URL || process.env.APP_URL || "http://localhost:3456"
   ).replace(/\/+$/, "");
+  const rawAppHandle =
+    options.shopifyAppHandle !== undefined
+      ? options.shopifyAppHandle
+      : rawConfig.shopifyAppHandle !== undefined
+        ? rawConfig.shopifyAppHandle
+        : process.env.SHOPIFY_APP_HANDLE;
+  const shopifyAppHandle =
+    typeof rawAppHandle === "string" && rawAppHandle.trim().length > 0
+      ? rawAppHandle.trim()
+      : "shopfoil";
   const demoShop = String(rawConfig.demoShop || "demo-store.myshopify.com").toLowerCase();
   const defaultPort = Number(rawConfig.port ?? process.env.PORT ?? 3456);
   const oauthTokenExchangeImpl = rawConfig.oauthTokenExchangeImpl || null;
+  const tokenExchangeImpl =
+    typeof options.tokenExchangeImpl === "function"
+      ? options.tokenExchangeImpl
+      : typeof rawConfig.tokenExchangeImpl === "function"
+        ? rawConfig.tokenExchangeImpl
+        : null;
+  const graphqlFetchImpl =
+    typeof options.graphqlFetchImpl === "function"
+      ? options.graphqlFetchImpl
+      : typeof rawConfig.graphqlFetchImpl === "function"
+        ? rawConfig.graphqlFetchImpl
+        : typeof options.fetchImpl === "function"
+          ? options.fetchImpl
+          : typeof rawConfig.fetchImpl === "function"
+            ? rawConfig.fetchImpl
+            : null;
 
   let mockShopify = options.mockShopify || null;
   const demoMode =
@@ -490,7 +530,8 @@ export function createAppServer(options = {}) {
       }
       const client = createGraphQLClient({
         shopDomain,
-        accessToken: shopRecord.accessToken
+        accessToken: shopRecord.accessToken,
+        fetchImpl: graphqlFetchImpl || undefined
       });
       return createShopifyOperationsAdapter(client);
     };
@@ -498,7 +539,87 @@ export function createAppServer(options = {}) {
   }
 
   const oauthStates = new Map();
+  const pendingTokenExchanges = new Map();
   let currentFaultMode = null;
+
+  async function exchangeSessionToken(shopDomain, rawSessionJwt) {
+    const normalizedShop = String(shopDomain || "").trim().toLowerCase();
+    if (!isValidShopDomain(normalizedShop)) {
+      const err = new Error(`Invalid shopDomain for managed token exchange: ${shopDomain}`);
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!shopifyApiKey || !shopifyApiSecret) {
+      const err = new Error("Shopify API credentials are required for managed token exchange");
+      err.statusCode = 503;
+      throw err;
+    }
+
+    const inFlight = pendingTokenExchanges.get(normalizedShop);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const exchangePromise = (async () => {
+      const endpoint = `https://${normalizedShop}/admin/oauth/access_token`;
+      const body = {
+        client_id: shopifyApiKey,
+        client_secret: shopifyApiSecret,
+        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+        subject_token: rawSessionJwt,
+        subject_token_type: "urn:ietf:params:oauth:token-type:id-token",
+        requested_token_type: "urn:shopify:params:oauth:token-type:offline-access-token"
+      };
+
+      let tokenData;
+      if (tokenExchangeImpl) {
+        tokenData = await tokenExchangeImpl({
+          shopDomain: normalizedShop,
+          endpoint,
+          subjectToken: rawSessionJwt,
+          body
+        });
+      } else {
+        const tokenRes = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json"
+          },
+          body: JSON.stringify(body)
+        });
+        if (!tokenRes.ok) {
+          const err = new Error(`Shopify managed token exchange failed with status ${tokenRes.status}`);
+          err.statusCode = 502;
+          throw err;
+        }
+        tokenData = await tokenRes.json();
+      }
+
+      const accessToken = tokenData?.access_token || tokenData?.accessToken;
+      if (typeof accessToken !== "string" || accessToken.trim().length === 0) {
+        const err = new Error("Shopify managed token exchange did not return an access_token");
+        err.statusCode = 502;
+        throw err;
+      }
+
+      return Promise.resolve(
+        store.upsertShop({
+          shopDomain: normalizedShop,
+          accessToken: accessToken.trim(),
+          scope: tokenData.scope || REQUIRED_SCOPES.join(","),
+          installedAt: new Date().toISOString()
+        })
+      );
+    })();
+
+    pendingTokenExchanges.set(normalizedShop, exchangePromise);
+    try {
+      return await exchangePromise;
+    } finally {
+      pendingTokenExchanges.delete(normalizedShop);
+    }
+  }
 
   function pruneOAuthStates() {
     const now = Date.now();
@@ -567,7 +688,8 @@ export function createAppServer(options = {}) {
             authenticated: true,
             authType: "session_token",
             shopDomain: jwt.shopDomain,
-            actor: jwt.sub ? `shopify-admin:${jwt.sub}` : "shopify-admin"
+            actor: jwt.sub ? `shopify-admin:${jwt.sub}` : "shopify-admin",
+            sessionToken: token
           };
         }
       }
@@ -890,9 +1012,75 @@ export function createAppServer(options = {}) {
         }
         const shopDomain = auth.shopDomain;
 
+        if (auth.authType === "session_token") {
+          const existingShop = await Promise.resolve(store.getShop(shopDomain));
+          if (!existingShop || !existingShop.accessToken) {
+            await exchangeSessionToken(shopDomain, auth.sessionToken);
+          }
+        }
+
         if (method === "GET" && pathname === "/api/overview") {
           const overview = await buildOverview(shopDomain);
           sendJson(res, 200, overview);
+          return;
+        }
+
+        if (method === "GET" && pathname === "/api/billing") {
+          if (demoMode) {
+            sendJson(res, 200, {
+              ok: true,
+              mode: "demo",
+              managedPricing: true,
+              active: true,
+              activeSubscriptions: [{ name: "Pro (Demo)", status: "ACTIVE", test: true }],
+              pricingUrl: null,
+              plans: PLANS
+            });
+            return;
+          }
+
+          const shopRecord = await Promise.resolve(store.getShop(shopDomain));
+          if (!shopRecord || !shopRecord.accessToken) {
+            sendJson(res, 403, {
+              ok: false,
+              error: `Shop ${shopDomain} is not installed or missing access token`
+            });
+            return;
+          }
+
+          const billingClient = createGraphQLClient({
+            shopDomain,
+            accessToken: shopRecord.accessToken,
+            fetchImpl: graphqlFetchImpl || (mockShopify ? mockShopify.fetchImpl : undefined)
+          });
+
+          let gqlResult;
+          try {
+            gqlResult = await billingClient.query(ACTIVE_SUBSCRIPTIONS_QUERY);
+          } catch (err) {
+            if (typeof err?.statusCode !== "number") {
+              err.statusCode = 502;
+            }
+            throw err;
+          }
+
+          const activeSubscriptions = Array.isArray(
+            gqlResult?.data?.currentAppInstallation?.activeSubscriptions
+          )
+            ? gqlResult.data.currentAppInstallation.activeSubscriptions
+            : [];
+          const storeHandle = shopDomain.replace(/\.myshopify\.com$/i, "");
+          const pricingUrl = `https://admin.shopify.com/store/${encodeURIComponent(storeHandle)}/charges/${encodeURIComponent(shopifyAppHandle)}/pricing_plans`;
+
+          sendJson(res, 200, {
+            ok: true,
+            mode: "live",
+            managedPricing: true,
+            active: activeSubscriptions.some((s) => s?.status === "ACTIVE"),
+            activeSubscriptions,
+            pricingUrl,
+            plans: PLANS
+          });
           return;
         }
 
@@ -1211,6 +1399,7 @@ export function createAppServer(options = {}) {
     state: {
       demoMode,
       demoShop,
+      shopifyAppHandle,
       engine,
       store,
       mockShopify,

@@ -1,0 +1,20 @@
+{
+  "main_module": "apps/cloudflare-worker/worker.mjs",
+  "compatibility_date": "2026-12-30",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "bindings": [
+    {
+      "type": "d1",
+      "name": "SHOPFOIL_DB",
+      "id": "e2178626-09e4-45cf-8389-4bb9ccee4f9e"
+    }
+  ]
+}
