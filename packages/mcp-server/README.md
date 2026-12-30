@@ -39,7 +39,7 @@ npx -y shopfoil-mcp --setup cursor --demo --write
 Mint a Bearer API token inside your embedded ShopFoil Shopify Admin app, then set `SHOPFOIL_URL` and `SHOPFOIL_TOKEN`:
 
 ```bash
-SHOPFOIL_URL=https://shopfoil.onrender.com \
+SHOPFOIL_URL=https://shopfoil.agentreceipts.tech \
 SHOPFOIL_TOKEN=sf_your_token_here \
 npx -y shopfoil-mcp
 ```
