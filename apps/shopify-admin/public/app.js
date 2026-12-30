@@ -185,23 +185,31 @@ function showToast(message, kind = "ok") {
   }, 5000);
 }
 
-async function getAuthHeaders() {
+async function getAuthHeaders({ forceFresh = false } = {}) {
   const headers = { Accept: "application/json" };
+  let token = "";
   if (window.shopify && typeof window.shopify.idToken === "function") {
     try {
-      const token = await window.shopify.idToken();
-      if (token) {
-        headers.Authorization = `Bearer ${token}`;
-      }
+      token = (await window.shopify.idToken()) || "";
     } catch {
-      // Fallback for non-embedded local demo mode
+      // Fallback to URL id_token on initial iframe boot or non-embedded demo mode
     }
+  }
+  if (!token && !forceFresh) {
+    try {
+      token = new URLSearchParams(window.location.search).get("id_token") || "";
+    } catch {
+      // Ignore URL parsing errors
+    }
+  }
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
   return headers;
 }
 
 async function apiRequest(method, url, body, { retried = false } = {}) {
-  const headers = await getAuthHeaders();
+  const headers = await getAuthHeaders({ forceFresh: retried });
   const init = { method, headers };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";

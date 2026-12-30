@@ -199,7 +199,9 @@ function decodeBase64UrlJson(segment) {
     return null;
   }
   try {
-    const raw = Buffer.from(segment, "base64url").toString("utf8");
+    const normalized = segment.replaceAll("-", "+").replaceAll("_", "/");
+    const padLen = (4 - (normalized.length % 4)) % 4;
+    const raw = Buffer.from(normalized + "=".repeat(padLen), "base64").toString("utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return null;
@@ -211,7 +213,7 @@ function decodeBase64UrlJson(segment) {
 }
 
 export function verifyAppBridgeSessionToken(jwtToken, options = {}) {
-  const { apiKey, apiSecret, clockToleranceSec = 0, nowSec } = options || {};
+  const { apiKey, apiSecret, clockToleranceSec = 10, nowSec } = options || {};
 
   if (typeof jwtToken !== "string" || jwtToken.length === 0) {
     return { valid: false, reason: "Missing session token", shopDomain: null, payload: null };
@@ -241,7 +243,10 @@ export function verifyAppBridgeSessionToken(jwtToken, options = {}) {
   const expectedSigB64 = crypto
     .createHmac("sha256", apiSecret)
     .update(signingInput, "utf8")
-    .digest("base64url");
+    .digest("base64")
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
 
   if (!timingSafeStringEqual(expectedSigB64, signatureB64)) {
     return { valid: false, reason: "Invalid JWT signature", shopDomain: null, payload: null };

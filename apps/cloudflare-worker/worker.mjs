@@ -453,6 +453,7 @@ export function createWorkerHandler(overrides = {}) {
         let targetShopDomain = null;
         let resolvedAuthType = null;
         let sessionJwtToken = null;
+        let jwtFailureReason = null;
 
         const bearerToken = extractBearerToken(request);
         if (bearerToken) {
@@ -469,12 +470,26 @@ export function createWorkerHandler(overrides = {}) {
               targetShopDomain = jwt.shopDomain;
               resolvedAuthType = "session_token";
               sessionJwtToken = bearerToken;
+            } else {
+              jwtFailureReason = jwt.reason || "invalid_jwt";
             }
           }
         } else if (pathname.startsWith("/webhooks/")) {
           targetShopDomain = extractWebhookShopDomain(request, rawBodyBuffer);
         } else if (config.demoMode) {
           targetShopDomain = config.demoShop;
+        }
+
+        if (!config.demoMode && pathname.startsWith("/api/") && !resolvedAuthType) {
+          console.warn(
+            "[shopfoil-auth-401]",
+            JSON.stringify({
+              path: pathname,
+              hasBearer: Boolean(bearerToken),
+              bearerParts: bearerToken ? bearerToken.split(".").length : 0,
+              jwtReason: jwtFailureReason,
+            }),
+          );
         }
 
         // 7. Hydrate request-scoped synchronous store mirror + durable signing keys
@@ -496,7 +511,7 @@ export function createWorkerHandler(overrides = {}) {
           const isExplicitExchange = method === "POST" && pathname === "/auth/token-exchange";
           const needsExchange =
             !existingShop?.accessToken &&
-            (isExplicitExchange || isAdapterOperationRoute(method, pathname));
+            (isExplicitExchange || pathname.startsWith("/api/") || isAdapterOperationRoute(method, pathname));
 
           if (needsExchange) {
             const tokenData =
