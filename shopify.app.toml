@@ -2,7 +2,7 @@
 # Replace client_id with your Shopify Partner App API key (SHOPIFY_API_KEY)
 # and update application_url / redirect_urls if deploying to a custom domain.
 
-client_id = "REPLACE_WITH_SHOPIFY_API_KEY"
+client_id = "a14f6bed79e1bbadd63e69aea2506a1d"
 name = "ShopFoil"
 application_url = "https://shopfoil.agentreceipts.tech"
 embedded = true
