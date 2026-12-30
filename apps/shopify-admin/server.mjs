@@ -673,7 +673,16 @@ export function createAppServer(options = {}) {
   }
 
   async function authenticateApiRequest(req) {
-    const authHeader = req.headers.authorization;
+    const rawFallbackSessionToken =
+      typeof req.headers["x-shopfoil-session-token"] === "string"
+        ? req.headers["x-shopfoil-session-token"].trim()
+        : "";
+    const authHeader =
+      typeof req.headers.authorization === "string" && req.headers.authorization.trim().length > 0
+        ? req.headers.authorization
+        : rawFallbackSessionToken
+          ? `Bearer ${rawFallbackSessionToken}`
+          : "";
     if (typeof authHeader === "string" && authHeader.trim().length > 0) {
       if (!/^Bearer\s+/i.test(authHeader.trim())) {
         return { authenticated: false, statusCode: 401, error: "Authorization header must use Bearer scheme" };

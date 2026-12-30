@@ -204,6 +204,7 @@ async function getAuthHeaders({ forceFresh = false } = {}) {
   }
   if (token) {
     headers.Authorization = `Bearer ${token}`;
+    headers["X-ShopFoil-Session-Token"] = token;
   }
   return headers;
 }

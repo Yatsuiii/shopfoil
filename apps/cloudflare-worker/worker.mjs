@@ -134,11 +134,17 @@ function resolveRuntimeConfig(env, requestUrl) {
 
 function extractBearerToken(request) {
   const authHeader = request.headers.get("authorization");
-  if (typeof authHeader !== "string" || !/^Bearer\s+/i.test(authHeader.trim())) {
-    return null;
+  if (typeof authHeader === "string" && /^Bearer\s+/i.test(authHeader.trim())) {
+    const token = authHeader.trim().replace(/^Bearer\s+/i, "").trim();
+    if (token) {
+      return token;
+    }
   }
-  const token = authHeader.trim().replace(/^Bearer\s+/i, "").trim();
-  return token || null;
+  const fallbackHeader = request.headers.get("x-shopfoil-session-token");
+  if (typeof fallbackHeader === "string" && fallbackHeader.trim().length > 0) {
+    return fallbackHeader.trim();
+  }
+  return null;
 }
 
 function extractWebhookShopDomain(request, rawBodyBuffer) {
