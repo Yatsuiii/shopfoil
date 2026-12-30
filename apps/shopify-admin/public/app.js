@@ -5,11 +5,35 @@ const state = {
   catalogVariants: [],
   activeTab: "approvals",
   planFilter: "ALL",
+  planSearch: "",
+  selectedPlanId: null,
+  selectedSnapshotId: null,
+  inlineVerifyResults: {},
   selectedClient: "claude-code",
   lastMintedToken: null,
   modalReceipt: null,
   modalReceiptId: null,
-  busy: false
+  policyBaseline: null,
+  policyDirty: false
+};
+
+const TAB_HEADER_META = {
+  approvals: {
+    title: "Approvals & dry-run diffs",
+    subtitle: "Review pre-write SKU diffs, guardrail findings, and pending agent changes before any Shopify mutation runs."
+  },
+  snapshots: {
+    title: "Snapshots & 1-click rollback",
+    subtitle: "Inspect independent GraphQL read-back verification, Ed25519 signed receipts, and restore pre-write state."
+  },
+  policy: {
+    title: "Store guardrails",
+    subtitle: "Configure deterministic price floors, batch ceilings, approval thresholds, and locked catalog rules."
+  },
+  connect: {
+    title: "Connect Claude Code / Cursor",
+    subtitle: "Mint scoped Store MCP API tokens and connect AI coding agents through ShopFoil guardrails."
+  }
 };
 
 const DEFAULT_POLICY_FALLBACK = {
@@ -52,10 +76,9 @@ function formatFieldValue(field, value) {
   return String(value ?? "-");
 }
 
-function formatDeltaPct(change) {
+function computeDeltaNumber(change) {
   if (typeof change?.priceDeltaPct === "number" && Number.isFinite(change.priceDeltaPct)) {
-    const sign = change.priceDeltaPct > 0 ? "+" : "";
-    return `${sign}${change.priceDeltaPct.toFixed(1)}%`;
+    return change.priceDeltaPct;
   }
   if (
     change?.field === "priceCents" &&
@@ -63,11 +86,37 @@ function formatDeltaPct(change) {
     change.before > 0 &&
     typeof change.after === "number"
   ) {
-    const pct = ((change.after - change.before) / change.before) * 100;
-    const sign = pct > 0 ? "+" : "";
-    return `${sign}${pct.toFixed(1)}%`;
+    return ((change.after - change.before) / change.before) * 100;
   }
-  return "-";
+  return null;
+}
+
+function formatDeltaPct(change) {
+  const num = computeDeltaNumber(change);
+  if (num === null) {
+    return "-";
+  }
+  const sign = num > 0 ? "+" : "";
+  return `${sign}${num.toFixed(1)}%`;
+}
+
+function maxDeltaSummary(changes) {
+  let extreme = null;
+  for (const c of changes || []) {
+    const val = computeDeltaNumber(c);
+    if (val === null) {
+      continue;
+    }
+    if (extreme === null || Math.abs(val) > Math.abs(extreme)) {
+      extreme = val;
+    }
+  }
+  if (extreme === null) {
+    return { text: "-", cls: "" };
+  }
+  const sign = extreme > 0 ? "+" : "";
+  const cls = extreme < 0 ? "delta-neg" : extreme > 0 ? "delta-pos" : "";
+  return { text: `${sign}${extreme.toFixed(1)}%`, cls };
 }
 
 function shortHash(hash) {
@@ -89,8 +138,7 @@ function formatTime(iso) {
     month: "short",
     day: "numeric",
     hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit"
+    minute: "2-digit"
   });
 }
 
@@ -101,7 +149,7 @@ function showToast(message, kind = "ok") {
     return;
   }
   bar.textContent = message;
-  bar.className = `toast toast-${kind}`;
+  bar.className = `p-toast ${kind === "err" ? "p-toast-err" : kind === "warn" ? "p-toast-warn" : ""}`;
   bar.classList.remove("hidden");
   if (toastTimer) {
     clearTimeout(toastTimer);
@@ -150,26 +198,42 @@ function receiptIdOf(rec) {
   return rec?.receiptId || rec?.id || "";
 }
 
-function statusPillHtml(status) {
+function polarisStatusBadge(status) {
   switch (status) {
     case "COMMITTED":
+      return `<span class="p-badge p-badge-success"><span class="p-dot p-dot-success"></span>Committed</span>`;
     case "ALLOW":
+      return `<span class="p-badge p-badge-success"><span class="p-dot p-dot-success"></span>Allowed</span>`;
     case "VERIFIED":
-      return `<span class="pill pill-emerald">${escapeHtml(status)}</span>`;
+      return `<span class="p-badge p-badge-success"><span class="p-dot p-dot-success"></span>Verified</span>`;
+    case "PLANNED":
+      return `<span class="p-badge p-badge-info"><span class="p-dot p-dot-info"></span>Ready to commit</span>`;
     case "PENDING_APPROVAL":
     case "NEEDS_APPROVAL":
-    case "PLANNED":
-      return `<span class="pill pill-amber">${escapeHtml(status.replaceAll("_", " "))}</span>`;
+      return `<span class="p-badge p-badge-warning"><span class="p-dot p-dot-warning"></span>Pending approval</span>`;
     case "DENIED":
     case "DENY":
+      return `<span class="p-badge p-badge-critical"><span class="p-dot p-dot-critical"></span>Blocked</span>`;
     case "COMMITTED_WITH_DRIFT":
     case "DRIFT_DETECTED":
-      return `<span class="pill pill-crimson">${escapeHtml(status.replaceAll("_", " "))}</span>`;
+      return `<span class="p-badge p-badge-critical"><span class="p-dot p-dot-critical"></span>Drift detected</span>`;
     case "ROLLED_BACK":
+      return `<span class="p-badge p-badge-neutral"><span class="p-dot p-dot-neutral"></span>Rolled back</span>`;
     case "REJECTED":
+      return `<span class="p-badge p-badge-neutral"><span class="p-dot p-dot-neutral"></span>Rejected</span>`;
     default:
-      return `<span class="pill pill-neutral">${escapeHtml(String(status || "UNKNOWN").replaceAll("_", " "))}</span>`;
+      return `<span class="p-badge p-badge-neutral">${escapeHtml(String(status || "Unknown"))}</span>`;
   }
+}
+
+function formatOperationName(op) {
+  const map = {
+    price_update: "Price update",
+    catalog_patch: "Catalog patch",
+    discount_plan: "Discount plan",
+    content_patch: "Content patch"
+  };
+  return map[op] || String(op || "Change plan");
 }
 
 function renderHeaderAndKpis() {
@@ -182,16 +246,19 @@ function renderHeaderAndKpis() {
   document.getElementById("api-version").textContent = `GraphQL ${ov.apiVersion || "2026-01"}`;
 
   const modePill = document.getElementById("mode-pill");
+  const simWrap = document.getElementById("simulate-menu-wrap");
+  const demoBanner = document.getElementById("demo-banner");
+
   if (ov.mode === "demo") {
-    modePill.textContent = "Demo Sandbox";
-    modePill.className = "pill pill-amber";
-    document.getElementById("demo-launcher").classList.remove("hidden");
-    document.getElementById("drift-control").classList.remove("hidden");
+    modePill.textContent = "Sandbox";
+    modePill.className = "p-badge p-badge-info";
+    simWrap?.classList.remove("hidden");
+    demoBanner?.classList.remove("hidden");
   } else {
-    modePill.textContent = "Live Store";
-    modePill.className = "pill pill-emerald";
-    document.getElementById("demo-launcher").classList.add("hidden");
-    document.getElementById("drift-control").classList.add("hidden");
+    modePill.textContent = "Live";
+    modePill.className = "p-badge p-badge-success";
+    simWrap?.classList.add("hidden");
+    demoBanner?.classList.add("hidden");
   }
 
   const driftActive = ov.demoFaultMode === "silent_price_drift";
@@ -200,23 +267,30 @@ function renderHeaderAndKpis() {
   const driftLabel = document.getElementById("drift-label");
   if (driftBtn && driftDot && driftLabel) {
     driftBtn.setAttribute("aria-pressed", driftActive ? "true" : "false");
-    driftDot.className = `status-dot ${driftActive ? "dot-fault" : "dot-ok"}`;
-    driftLabel.textContent = driftActive ? "Fault Active: Silent Drift" : "Read-Back: Normal";
-    driftBtn.className = driftActive ? "btn btn-danger-outline btn-sm" : "btn btn-subtle btn-sm";
+    driftDot.className = `p-dot ${driftActive ? "p-dot-critical" : "p-dot-success"}`;
+    driftLabel.textContent = driftActive
+      ? "Simulate read-back drift: On"
+      : "Simulate read-back drift: Off";
+    driftBtn.className = driftActive
+      ? "p-btn p-btn-critical-outline p-btn-sm"
+      : "p-btn p-btn-secondary p-btn-sm";
   }
 
   const counts = ov.counts || {};
-  const kpiPending = document.getElementById("kpi-pending");
-  kpiPending.textContent = String(counts.pendingApprovals ?? 0);
-  kpiPending.className = `kpi-value mono ${(counts.pendingApprovals || 0) > 0 ? "accent-amber" : ""}`;
+  const pendingCount = counts.pendingApprovals ?? 0;
+  document.getElementById("kpi-pending").textContent = String(pendingCount);
+  const pendingBadge = document.getElementById("kpi-pending-badge");
+  if (pendingBadge) {
+    if (pendingCount > 0) {
+      pendingBadge.textContent = "Review";
+      pendingBadge.className = "p-badge p-badge-warning";
+    } else {
+      pendingBadge.classList.add("hidden");
+    }
+  }
 
-  const kpiDenied = document.getElementById("kpi-denied");
-  kpiDenied.textContent = String(counts.deniedPlans ?? 0);
-  kpiDenied.className = `kpi-value mono ${(counts.deniedPlans || 0) > 0 ? "accent-crimson" : ""}`;
-
-  const kpiVerified = document.getElementById("kpi-verified");
-  kpiVerified.textContent = String(counts.verifiedReceipts ?? 0);
-  kpiVerified.className = `kpi-value mono ${(counts.verifiedReceipts || 0) > 0 ? "accent-emerald" : ""}`;
+  document.getElementById("kpi-denied").textContent = String(counts.deniedPlans ?? 0);
+  document.getElementById("kpi-verified").textContent = String(counts.verifiedReceipts ?? 0);
 
   const kpiVerifiedNote = document.getElementById("kpi-verified-note");
   if ((counts.driftReceipts || 0) > 0) {
@@ -226,155 +300,215 @@ function renderHeaderAndKpis() {
   }
 
   document.getElementById("kpi-snapshots").textContent = String(counts.rollbackReadySnapshots ?? 0);
-  document.getElementById("badge-approvals").textContent = String(counts.pendingApprovals ?? 0);
+  document.getElementById("badge-approvals").textContent = String(pendingCount);
   document.getElementById("badge-snapshots").textContent = String(counts.totalSnapshots ?? 0);
+}
+
+function renderPlanInspector(plan, protectedTagSet) {
+  const id = planIdOf(plan);
+  const diff = plan.diff || {};
+  const changes = Array.isArray(diff.changes) ? diff.changes : [];
+  const violations = Array.isArray(plan.policyResult?.violations) ? plan.policyResult.violations : [];
+
+  const violationsHtml =
+    violations.length > 0
+      ? `<div class="p-violation-stack">${violations
+          .map((v) => {
+            const isApproval = v.severity === "NEEDS_APPROVAL";
+            return `
+              <div class="p-violation-banner ${isApproval ? "p-violation-approval" : "p-violation-deny"}">
+                <div>
+                  <strong class="mono">${escapeHtml(v.code)}</strong>
+                  <span> ${escapeHtml(v.message)}</span>
+                </div>
+                <span class="mono">${escapeHtml(v.entityId || "")}</span>
+              </div>`;
+          })
+          .join("")}</div>`
+      : "";
+
+  const rowsHtml =
+    changes.length > 0
+      ? changes
+          .map((c) => {
+            const deltaStr = formatDeltaPct(c);
+            const deltaClass = deltaStr.startsWith("-")
+              ? "delta-neg"
+              : deltaStr.startsWith("+")
+                ? "delta-pos"
+                : "";
+            const tags = Array.isArray(c.tags) ? c.tags : [];
+            const tagsHtml =
+              tags.length > 0
+                ? tags
+                    .map((t) => {
+                      const locked = protectedTagSet.has(String(t).toLowerCase());
+                      return `<span class="p-tag ${locked ? "p-tag-locked" : ""}">${escapeHtml(t)}</span>`;
+                    })
+                    .join("")
+                : `<span class="p-muted">-</span>`;
+            return `
+              <tr>
+                <td>
+                  <div class="p-cell-primary">${escapeHtml(c.label || c.entityId)}</div>
+                  <div class="p-cell-sub mono">${escapeHtml(c.entityId || "")}</div>
+                </td>
+                <td class="mono">${escapeHtml(c.field || "-")}</td>
+                <td>${tagsHtml}</td>
+                <td class="mono col-right">${escapeHtml(formatFieldValue(c.field, c.before))}</td>
+                <td class="mono col-right">${escapeHtml(formatFieldValue(c.field, c.after))}</td>
+                <td class="mono col-right ${deltaClass}">${escapeHtml(deltaStr)}</td>
+              </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="6" class="p-muted">No entity changes recorded in diff.</td></tr>`;
+
+  let actionsHtml = "";
+  if (plan.status === "PENDING_APPROVAL") {
+    actionsHtml = `
+      <button type="button" class="p-btn p-btn-critical-outline p-btn-sm" data-action="reject-plan" data-plan-id="${escapeHtml(id)}">Reject</button>
+      <button type="button" class="p-btn p-btn-primary p-btn-sm" data-action="approve-plan" data-plan-id="${escapeHtml(id)}">Approve &amp; apply</button>
+    `;
+  } else if (plan.status === "PLANNED") {
+    actionsHtml = `
+      <button type="button" class="p-btn p-btn-secondary p-btn-sm" data-action="reject-plan" data-plan-id="${escapeHtml(id)}">Reject</button>
+      <button type="button" class="p-btn p-btn-primary p-btn-sm" data-action="commit-plan" data-plan-id="${escapeHtml(id)}">Commit plan</button>
+    `;
+  }
+
+  const zeroWriteHtml =
+    plan.status === "DENIED"
+      ? `<div class="p-zero-write-note">Blocked before mutation: <strong class="mono">0 GraphQL writes executed</strong>. Store guardrails prevented this plan from reaching Shopify.</div>`
+      : "";
+
+  return `
+    <tr class="p-inspector-row">
+      <td colspan="6">
+        <div class="p-inspector">
+          <div class="p-inspector-head">
+            <div class="p-inspector-meta">
+              <span>Plan ID: <strong class="mono">${escapeHtml(id)}</strong></span>
+              <span>Actor: <strong class="mono">${escapeHtml(plan.actor || "-")}</strong></span>
+              <span>Diff hash: <strong class="mono">${escapeHtml(shortHash(diff.diffHash))}</strong></span>
+              <span>Entities: <strong class="mono">${escapeHtml(changes.length)}</strong></span>
+            </div>
+            <div class="p-inspector-actions">${actionsHtml}</div>
+          </div>
+          ${violationsHtml}
+          <div class="p-subtable-wrap">
+            <table class="p-subtable">
+              <thead>
+                <tr>
+                  <th>SKU / Entity</th>
+                  <th>Field</th>
+                  <th>Tags</th>
+                  <th class="col-right">Before</th>
+                  <th class="col-right">After</th>
+                  <th class="col-right">Delta</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
+          ${zeroWriteHtml}
+        </div>
+      </td>
+    </tr>`;
 }
 
 function renderPlans() {
   const ov = state.overview;
-  const container = document.getElementById("plans-list");
+  const tbody = document.getElementById("plans-tbody");
   const countLabel = document.getElementById("plans-count-label");
-  if (!ov || !container) {
+  if (!ov || !tbody) {
     return;
   }
 
   const allPlans = ov.plans || [];
+  const query = state.planSearch.trim().toLowerCase();
+
   const filtered = allPlans.filter((plan) => {
-    if (state.planFilter === "ALL") {
+    if (state.planFilter !== "ALL") {
+      if (state.planFilter === "COMMITTED") {
+        if (plan.status !== "COMMITTED" && plan.status !== "COMMITTED_WITH_DRIFT") {
+          return false;
+        }
+      } else if (plan.status !== state.planFilter) {
+        return false;
+      }
+    }
+    if (!query) {
       return true;
     }
-    if (state.planFilter === "COMMITTED") {
-      return plan.status === "COMMITTED" || plan.status === "COMMITTED_WITH_DRIFT";
-    }
-    return plan.status === state.planFilter;
+    const id = planIdOf(plan).toLowerCase();
+    const actor = String(plan.actor || "").toLowerCase();
+    const op = String(plan.diff?.operation || plan.operation || "").toLowerCase();
+    const changesText = (plan.diff?.changes || [])
+      .map((c) => `${c.label || ""} ${c.entityId || ""} ${(c.tags || []).join(" ")}`)
+      .join(" ")
+      .toLowerCase();
+    return id.includes(query) || actor.includes(query) || op.includes(query) || changesText.includes(query);
   });
 
-  countLabel.textContent = `${filtered.length} of ${allPlans.length} plan(s)`;
+  if (countLabel) {
+    countLabel.textContent = `${filtered.length} of ${allPlans.length} plan(s)`;
+  }
 
   if (filtered.length === 0) {
-    container.innerHTML = `<div class="empty-state">No execution plans match this filter.</div>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="p-empty-cell">No execution plans match the active filter.</td></tr>`;
     return;
+  }
+
+  // Default to selecting the first pending approval or first visible plan
+  const hasSelected = state.selectedPlanId && filtered.some((p) => planIdOf(p) === state.selectedPlanId);
+  if (!hasSelected && state.selectedPlanId === null) {
+    const firstPending = filtered.find((p) => p.status === "PENDING_APPROVAL");
+    state.selectedPlanId = planIdOf(firstPending || filtered[0]);
   }
 
   const policy = ov.policy || DEFAULT_POLICY_FALLBACK;
   const protectedTagSet = new Set((policy.protectedTags || []).map((t) => t.toLowerCase()));
 
-  container.innerHTML = filtered
+  tbody.innerHTML = filtered
     .map((plan) => {
       const id = planIdOf(plan);
-      const diff = plan.diff || {};
-      const changes = Array.isArray(diff.changes) ? diff.changes : [];
-      const violations = Array.isArray(plan.policyResult?.violations) ? plan.policyResult.violations : [];
+      const isSelected = state.selectedPlanId === id;
+      const changes = Array.isArray(plan.diff?.changes) ? plan.diff.changes : [];
+      const firstLabel = changes[0]?.label || changes[0]?.entityId || "No targets";
+      const extraCount = changes.length > 1 ? ` +${changes.length - 1} more` : "";
+      const delta = maxDeltaSummary(changes);
 
-      const violationsHtml =
-        violations.length > 0
-          ? `<div class="violation-list">${violations
-              .map((v) => {
-                const isApproval = v.severity === "NEEDS_APPROVAL";
-                return `
-                <div class="violation-item ${isApproval ? "severity-approval" : ""}">
-                  <div>
-                    <strong class="mono">${escapeHtml(v.code)}</strong>
-                    <span>${escapeHtml(v.message)}</span>
-                  </div>
-                  <span class="mono">${escapeHtml(v.entityId || "")}</span>
-                </div>`;
-              })
-              .join("")}</div>`
-          : "";
-
-      const rowsHtml =
-        changes.length > 0
-          ? changes
-              .map((c) => {
-                const deltaStr = formatDeltaPct(c);
-                const deltaClass = deltaStr.startsWith("-")
-                  ? "delta-neg"
-                  : deltaStr.startsWith("+")
-                    ? "delta-pos"
-                    : "";
-                const tags = Array.isArray(c.tags) ? c.tags : [];
-                const tagsHtml =
-                  tags.length > 0
-                    ? tags
-                        .map((t) => {
-                          const locked = protectedTagSet.has(String(t).toLowerCase());
-                          return `<span class="tag-chip ${locked ? "tag-chip-locked" : ""}">${escapeHtml(t)}</span>`;
-                        })
-                        .join("")
-                    : `<span class="muted">-</span>`;
-                return `
-                  <tr>
-                    <td>
-                      <div><strong>${escapeHtml(c.label || c.entityId)}</strong></div>
-                      <div class="mono small muted">${escapeHtml(c.entityId || "")}</div>
-                    </td>
-                    <td class="mono">${escapeHtml(c.field || "-")}</td>
-                    <td>${tagsHtml}</td>
-                    <td class="mono col-right">${escapeHtml(formatFieldValue(c.field, c.before))}</td>
-                    <td class="mono col-right">${escapeHtml(formatFieldValue(c.field, c.after))}</td>
-                    <td class="mono col-right ${deltaClass}">${escapeHtml(deltaStr)}</td>
-                  </tr>`;
-              })
-              .join("")
-          : `<tr><td colspan="6" class="muted">No entity changes recorded in diff.</td></tr>`;
-
-      let actionsHtml = "";
+      let inlineAction = "";
       if (plan.status === "PENDING_APPROVAL") {
-        actionsHtml = `
-          <button type="button" class="btn btn-emerald btn-sm" data-action="approve-plan" data-plan-id="${escapeHtml(id)}">Approve &amp; Apply</button>
-          <button type="button" class="btn btn-danger-outline btn-sm" data-action="reject-plan" data-plan-id="${escapeHtml(id)}">Reject</button>
-        `;
+        inlineAction = `<button type="button" class="p-btn p-btn-primary p-btn-sm" data-action="approve-plan" data-plan-id="${escapeHtml(id)}">Approve &amp; apply</button>`;
       } else if (plan.status === "PLANNED") {
-        actionsHtml = `
-          <button type="button" class="btn btn-primary btn-sm" data-action="commit-plan" data-plan-id="${escapeHtml(id)}">Commit &amp; Verify</button>
-          <button type="button" class="btn btn-subtle btn-sm" data-action="reject-plan" data-plan-id="${escapeHtml(id)}">Reject</button>
-        `;
+        inlineAction = `<button type="button" class="p-btn p-btn-secondary p-btn-sm" data-action="commit-plan" data-plan-id="${escapeHtml(id)}">Commit</button>`;
       }
 
-      const zeroWriteHtml =
-        plan.status === "DENIED"
-          ? `<div class="zero-write-banner">Blocked before mutation: <strong class="mono">0 GraphQL writes executed</strong>. Guardrail policy prevented this plan from reaching Shopify.</div>`
-          : "";
+      const inspectBtn = `<button type="button" class="p-btn p-btn-plain p-btn-sm" data-action="toggle-plan" data-plan-id="${escapeHtml(id)}">${isSelected ? "Hide" : "Inspect"}</button>`;
 
-      return `
-        <article class="ledger-item">
-          <div class="ledger-item-head">
-            <div>
-              <div class="ledger-meta">
-                ${statusPillHtml(plan.status)}
-                <strong class="mono">${escapeHtml(diff.operation || plan.operation || "price_update")}</strong>
-                <span class="mono small muted">${escapeHtml(id)}</span>
-              </div>
-              <div class="ledger-submeta">
-                <span>Actor: <strong class="mono">${escapeHtml(plan.actor || "-")}</strong></span>
-                <span>Entities: <strong class="mono">${escapeHtml(changes.length)}</strong></span>
-                <span>Diff Hash: <span class="mono">${escapeHtml(shortHash(diff.diffHash))}</span></span>
-                <span>Created: ${escapeHtml(formatTime(plan.createdAt))}</span>
-              </div>
+      const rowHtml = `
+        <tr class="p-row-clickable ${isSelected ? "p-row-selected" : ""}" data-select-plan="${escapeHtml(id)}">
+          <td>
+            <div class="p-cell-primary">${escapeHtml(formatOperationName(plan.diff?.operation || plan.operation))}</div>
+            <div class="p-cell-sub mono">${escapeHtml(id)}</div>
+          </td>
+          <td>
+            <div class="p-cell-primary">${escapeHtml(firstLabel)}</div>
+            <div class="p-cell-sub">${escapeHtml(changes.length)} entity change(s)${escapeHtml(extraCount)}</div>
+          </td>
+          <td class="mono col-right ${delta.cls}">${escapeHtml(delta.text)}</td>
+          <td>${polarisStatusBadge(plan.status)}</td>
+          <td class="p-cell-sub">${escapeHtml(formatTime(plan.createdAt))}</td>
+          <td class="col-right">
+            <div class="p-row-actions">
+              ${inlineAction}
+              ${inspectBtn}
             </div>
-            <div class="ledger-actions">${actionsHtml}</div>
-          </div>
-          <div class="ledger-body">
-            ${violationsHtml}
-            <div class="table-wrap">
-              <table class="ledger-table">
-                <thead>
-                  <tr>
-                    <th>SKU / Entity</th>
-                    <th>Field</th>
-                    <th>Tags</th>
-                    <th class="col-right">Before</th>
-                    <th class="col-right">After</th>
-                    <th class="col-right">Delta</th>
-                  </tr>
-                </thead>
-                <tbody>${rowsHtml}</tbody>
-              </table>
-            </div>
-            ${zeroWriteHtml}
-          </div>
-        </article>`;
+          </td>
+        </tr>`;
+
+      return isSelected ? rowHtml + renderPlanInspector(plan, protectedTagSet) : rowHtml;
     })
     .join("");
 }
@@ -383,161 +517,227 @@ function findReceiptForSnapshot(snapshot, receipts) {
   const snapId = snapshotIdOf(snapshot);
   const planId = snapshot?.planId;
   return (
-    receipts.find((r) => r.snapshotId === snapId && r.kind !== "rollback") ||
+    receipts.find((r) => r.snapshotId === snapId && String(r.kind || "").toUpperCase() !== "ROLLBACK") ||
     receipts.find((r) => planId && r.planId === planId) ||
     null
   );
 }
 
-function renderSnapshots() {
-  const ov = state.overview;
-  const container = document.getElementById("snapshots-list");
-  if (!ov || !container) {
-    return;
-  }
+function renderSnapshotInspector(snap, linkedReceipt) {
+  const recId = linkedReceipt ? receiptIdOf(linkedReceipt) : "";
+  const mismatches = Array.isArray(linkedReceipt?.mismatches) ? linkedReceipt.mismatches : [];
+  const verifyState = recId ? state.inlineVerifyResults[recId] : null;
 
-  const snapshots = ov.snapshots || [];
-  const receipts = ov.receipts || [];
+  const verifyHtml = verifyState
+    ? `<div class="p-banner ${verifyState.valid ? "p-banner-success" : "p-banner-critical"}" style="margin-bottom: 12px;">${escapeHtml(verifyState.message)}</div>`
+    : "";
 
-  if (snapshots.length === 0) {
-    container.innerHTML = `<div class="empty-state">No committed snapshots yet. Commit or approve a plan to capture a pre-write snapshot and signed receipt.</div>`;
-    return;
-  }
-
-  container.innerHTML = snapshots
-    .map((snap) => {
-      const snapId = snapshotIdOf(snap);
-      const linkedReceipt = findReceiptForSnapshot(snap, receipts);
-      const recId = linkedReceipt ? receiptIdOf(linkedReceipt) : "";
-      const isRolledBack = snap.status === "ROLLED_BACK" || Boolean(snap.rolledBackAt);
-
-      let readbackBadge = `<span class="pill pill-neutral">Pending Receipt</span>`;
-      if (linkedReceipt) {
-        readbackBadge = linkedReceipt.verified
-          ? `<span class="pill pill-emerald">VERIFIED</span>`
-          : `<span class="pill pill-crimson">DRIFT DETECTED</span>`;
-      }
-
-      const mismatches = Array.isArray(linkedReceipt?.mismatches) ? linkedReceipt.mismatches : [];
-      const mismatchHtml =
-        mismatches.length > 0
-          ? `
-          <div class="violation-list">
-            <div class="violation-item">
-              <strong>Independent GraphQL read-back detected ${mismatches.length} mismatch(es) between expected and stored Shopify state.</strong>
-            </div>
-          </div>
-          <div class="table-wrap" style="margin-bottom: 12px;">
-            <table class="ledger-table">
-              <thead>
-                <tr>
-                  <th>Entity</th>
-                  <th>Field</th>
-                  <th class="col-right">Expected After</th>
-                  <th class="col-right">Actual Read-Back</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${mismatches
-                  .map(
-                    (m) => `
+  const mismatchHtml =
+    mismatches.length > 0
+      ? `
+        <div class="p-banner p-banner-critical" style="margin-bottom: 10px;">
+          Independent GraphQL read-back detected ${mismatches.length} mismatch(es) between expected and stored Shopify state.
+        </div>
+        <div class="p-subtable-wrap" style="margin-bottom: 12px;">
+          <table class="p-subtable">
+            <thead>
+              <tr>
+                <th>Entity</th>
+                <th>Field</th>
+                <th class="col-right">Expected after</th>
+                <th class="col-right">Actual read-back</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${mismatches
+                .map(
+                  (m) => `
                   <tr>
                     <td class="mono">${escapeHtml(m.entityId || "-")}</td>
                     <td class="mono">${escapeHtml(m.field || "-")}</td>
                     <td class="mono col-right">${escapeHtml(formatFieldValue(m.field, m.expected))}</td>
                     <td class="mono col-right delta-neg">${escapeHtml(formatFieldValue(m.field, m.actual))}</td>
                   </tr>`
-                  )
-                  .join("")}
-              </tbody>
-            </table>
-          </div>`
-          : "";
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>`
+      : "";
 
-      const entities = Array.isArray(snap.entities)
-        ? snap.entities
-        : Array.isArray(snap.changes)
-          ? snap.changes
-          : [];
+  const entities = Array.isArray(snap.changes)
+    ? snap.changes
+    : Array.isArray(snap.entities)
+      ? snap.entities
+      : [];
 
-      const entityRowsHtml =
-        entities.length > 0
-          ? entities
-              .map(
-                (e) => `
-              <tr>
-                <td>
-                  <div><strong>${escapeHtml(e.label || e.sku || e.entityId || e.variantId || "Entity")}</strong></div>
-                  <div class="mono small muted">${escapeHtml(e.entityId || e.variantId || "")}</div>
-                </td>
-                <td class="mono">${escapeHtml(e.field || "priceCents")}</td>
-                <td class="mono col-right">${escapeHtml(formatFieldValue(e.field || "priceCents", e.before ?? e.priceCents))}</td>
-              </tr>`
-              )
-              .join("")
-          : `<tr><td colspan="3" class="muted">Pre-write snapshot payload stored (${escapeHtml(shortHash(snap.snapshotHash))}).</td></tr>`;
+  const entityRows =
+    entities.length > 0
+      ? entities
+          .map(
+            (e) => `
+            <tr>
+              <td>
+                <div class="p-cell-primary">${escapeHtml(e.label || e.sku || e.entityId || e.variantId || "Entity")}</div>
+                <div class="p-cell-sub mono">${escapeHtml(e.entityId || e.variantId || "")}</div>
+              </td>
+              <td class="mono">${escapeHtml(e.field || "priceCents")}</td>
+              <td class="mono col-right">${escapeHtml(formatFieldValue(e.field || "priceCents", e.before ?? e.priceCents))}</td>
+            </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="3" class="p-muted">Pre-write snapshot payload captured (${escapeHtml(shortHash(snap.snapshotHash))}).</td></tr>`;
 
-      const receiptObj = linkedReceipt?.receipt || linkedReceipt;
-      const keyId = receiptObj?.keyId || "-";
+  const receiptObj = linkedReceipt?.receipt || linkedReceipt;
 
-      return `
-        <article class="ledger-item">
-          <div class="ledger-item-head">
-            <div>
-              <div class="ledger-meta">
-                ${readbackBadge}
-                ${isRolledBack ? `<span class="pill pill-neutral">ROLLED BACK</span>` : ""}
-                <strong class="mono">${escapeHtml(snapId)}</strong>
-              </div>
-              <div class="ledger-submeta">
-                <span>Plan: <span class="mono">${escapeHtml(snap.planId || "-")}</span></span>
-                <span>Snapshot Hash: <span class="mono">${escapeHtml(shortHash(snap.snapshotHash))}</span></span>
-                <span>Key ID: <span class="mono">${escapeHtml(shortHash(keyId))}</span></span>
-                <span>Captured: ${escapeHtml(formatTime(snap.createdAt))}</span>
-              </div>
+  return `
+    <tr class="p-inspector-row">
+      <td colspan="5">
+        <div class="p-inspector">
+          <div class="p-inspector-head">
+            <div class="p-inspector-meta">
+              <span>Plan: <strong class="mono">${escapeHtml(snap.planId || "-")}</strong></span>
+              <span>Snapshot hash: <strong class="mono">${escapeHtml(shortHash(snap.snapshotHash))}</strong></span>
+              <span>Key ID: <strong class="mono">${escapeHtml(shortHash(receiptObj?.keyId))}</strong></span>
             </div>
-            <div class="ledger-actions">
-              <button type="button" class="btn btn-amber-outline btn-sm" data-action="rollback-snapshot" data-snapshot-id="${escapeHtml(snapId)}" ${isRolledBack ? "disabled" : ""}>
-                ${isRolledBack ? "Rolled Back" : "1-Click Rollback"}
-              </button>
+          </div>
+          ${verifyHtml}
+          ${mismatchHtml}
+          <div class="p-subtable-wrap">
+            <table class="p-subtable">
+              <thead>
+                <tr>
+                  <th>Captured entity</th>
+                  <th>Field</th>
+                  <th class="col-right">Saved pre-write value</th>
+                </tr>
+              </thead>
+              <tbody>${entityRows}</tbody>
+            </table>
+          </div>
+        </div>
+      </td>
+    </tr>`;
+}
+
+function renderSnapshots() {
+  const ov = state.overview;
+  const tbody = document.getElementById("snapshots-tbody");
+  const countLabel = document.getElementById("snapshots-count-label");
+  if (!ov || !tbody) {
+    return;
+  }
+
+  const snapshots = ov.snapshots || [];
+  const receipts = ov.receipts || [];
+  if (countLabel) {
+    countLabel.textContent = `${snapshots.length} snapshot(s)`;
+  }
+
+  if (snapshots.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" class="p-empty-cell">No committed snapshots yet. Commit or approve a plan to capture a pre-write snapshot and signed receipt.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = snapshots
+    .map((snap) => {
+      const snapId = snapshotIdOf(snap);
+      const linkedReceipt = findReceiptForSnapshot(snap, receipts);
+      const recId = linkedReceipt ? receiptIdOf(linkedReceipt) : "";
+      const isRolledBack = snap.status === "ROLLED_BACK" || Boolean(snap.rolledBackAt);
+      const hasDrift = linkedReceipt && linkedReceipt.verified === false;
+      const isSelected = state.selectedSnapshotId === snapId || (hasDrift && state.selectedSnapshotId === null);
+
+      const entities = Array.isArray(snap.changes)
+        ? snap.changes
+        : Array.isArray(snap.entities)
+          ? snap.entities
+          : [];
+      const primaryEntity = entities[0]?.label || entities[0]?.sku || entities[0]?.entityId || "Captured state";
+
+      let statusBadge = `<span class="p-badge p-badge-neutral">Pending</span>`;
+      if (isRolledBack) {
+        statusBadge = polarisStatusBadge("ROLLED_BACK");
+      } else if (linkedReceipt) {
+        statusBadge = linkedReceipt.verified
+          ? polarisStatusBadge("VERIFIED")
+          : polarisStatusBadge("DRIFT_DETECTED");
+      }
+
+      const rowHtml = `
+        <tr class="p-row-clickable ${isSelected ? "p-row-selected" : ""}" data-select-snapshot="${escapeHtml(snapId)}">
+          <td>
+            <div class="p-cell-primary mono">${escapeHtml(snapId)}</div>
+            <div class="p-cell-sub">${escapeHtml(formatOperationName(snap.operation))} / ${escapeHtml(shortHash(snap.snapshotHash))}</div>
+          </td>
+          <td>
+            <div class="p-cell-primary">${escapeHtml(primaryEntity)}</div>
+            <div class="p-cell-sub">${escapeHtml(entities.length)} entity record(s)</div>
+          </td>
+          <td>${statusBadge}</td>
+          <td class="p-cell-sub">${escapeHtml(formatTime(snap.createdAt))}</td>
+          <td class="col-right">
+            <div class="p-row-actions">
               ${
                 recId
                   ? `
-                  <button type="button" class="btn btn-emerald-outline btn-sm" data-action="verify-receipt" data-receipt-id="${escapeHtml(recId)}">Verify Signature</button>
-                  <button type="button" class="btn btn-subtle btn-sm" data-action="view-receipt" data-receipt-id="${escapeHtml(recId)}">Receipt JSON</button>
-                `
+                    <button type="button" class="p-btn p-btn-secondary p-btn-sm" data-action="verify-receipt" data-receipt-id="${escapeHtml(recId)}" data-snapshot-id="${escapeHtml(snapId)}">Verify signature</button>
+                    <button type="button" class="p-btn p-btn-secondary p-btn-sm" data-action="view-receipt" data-receipt-id="${escapeHtml(recId)}">Inspect receipt</button>
+                  `
                   : ""
               }
+              <button type="button" class="p-btn ${isRolledBack ? "p-btn-secondary" : "p-btn-primary"} p-btn-sm" data-action="rollback-snapshot" data-snapshot-id="${escapeHtml(snapId)}" ${isRolledBack ? "disabled" : ""}>
+                ${isRolledBack ? "Rolled back" : "1-click rollback"}
+              </button>
             </div>
-          </div>
-          <div class="ledger-body">
-            <div id="verify-inline-${escapeHtml(recId)}" class="verify-banner hidden"></div>
-            ${mismatchHtml}
-            <div class="table-wrap">
-              <table class="ledger-table">
-                <thead>
-                  <tr>
-                    <th>Captured Entity</th>
-                    <th>Field</th>
-                    <th class="col-right">Saved Pre-Write Value</th>
-                  </tr>
-                </thead>
-                <tbody>${entityRowsHtml}</tbody>
-              </table>
-            </div>
-          </div>
-        </article>`;
+          </td>
+        </tr>`;
+
+      return isSelected ? rowHtml + renderSnapshotInspector(snap, linkedReceipt) : rowHtml;
     })
     .join("");
 }
 
-function renderPolicyForm() {
-  const ov = state.overview;
+function readPolicyFormPatch(form) {
+  const splitCsv = (str) =>
+    String(str || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  return {
+    maxPriceDropPct: Number(form.elements.maxPriceDropPct.value),
+    maxPriceIncreasePct: Number(form.elements.maxPriceIncreasePct.value),
+    minPriceCents: Math.round(Number(form.elements.minPriceUsd.value) * 100),
+    maxEntitiesPerBatch: Number(form.elements.maxEntitiesPerBatch.value),
+    maxDiscountPct: Number(form.elements.maxDiscountPct.value),
+    approvalPriceDropPct: Number(form.elements.approvalPriceDropPct.value),
+    approvalThresholdEntities: Number(form.elements.approvalThresholdEntities.value),
+    protectedTags: splitCsv(form.elements.protectedTags.value),
+    protectedCollectionHandles: splitCsv(form.elements.protectedCollectionHandles.value),
+    requireHumanApprovalAllWrites: Boolean(form.elements.requireHumanApprovalAllWrites.checked),
+    allowArchivedDeletion: Boolean(form.elements.allowArchivedDeletion.checked)
+  };
+}
+
+function updateSaveBarVisibility() {
+  const saveBar = document.getElementById("save-bar");
   const form = document.getElementById("policy-form");
-  if (!ov || !form) {
+  if (!saveBar || !form || !state.policyBaseline) {
     return;
   }
-  const p = ov.policy || DEFAULT_POLICY_FALLBACK;
+  const current = readPolicyFormPatch(form);
+  const dirty = JSON.stringify(current) !== JSON.stringify(state.policyBaseline);
+  state.policyDirty = dirty;
+  saveBar.classList.toggle("hidden", !dirty);
+}
+
+function populatePolicyForm(policy) {
+  const form = document.getElementById("policy-form");
+  if (!form) {
+    return;
+  }
+  const p = policy || DEFAULT_POLICY_FALLBACK;
 
   form.elements.maxPriceDropPct.value = p.maxPriceDropPct ?? 20;
   form.elements.maxPriceIncreasePct.value = p.maxPriceIncreasePct ?? 100;
@@ -553,13 +753,30 @@ function renderPolicyForm() {
   form.elements.requireHumanApprovalAllWrites.checked = Boolean(p.requireHumanApprovalAllWrites);
   form.elements.allowArchivedDeletion.checked = Boolean(p.allowArchivedDeletion);
 
+  state.policyBaseline = readPolicyFormPatch(form);
+  state.policyDirty = false;
+  document.getElementById("save-bar")?.classList.add("hidden");
+}
+
+function renderPolicyForm(forceReset = false) {
+  const ov = state.overview;
+  if (!ov) {
+    return;
+  }
+  if (!state.policyDirty || forceReset) {
+    populatePolicyForm(ov.policy || DEFAULT_POLICY_FALLBACK);
+  }
+
   const scopePills = document.getElementById("scope-pills");
   if (scopePills) {
     const scopes = Array.isArray(ov.scopes) ? ov.scopes : [];
     scopePills.innerHTML = [
-      ...scopes.map((s) => `<span class="pill pill-emerald mono">${escapeHtml(s)}</span>`),
-      `<span class="pill pill-neutral">0 PCD Scopes</span>`,
-      `<span class="pill pill-neutral">0 Theme Write Scopes</span>`
+      ...scopes.map(
+        (s) =>
+          `<span class="p-badge p-badge-success mono"><span class="p-dot p-dot-success"></span>${escapeHtml(s)}</span>`
+      ),
+      `<span class="p-badge p-badge-neutral">0 Protected Customer Data scopes</span>`,
+      `<span class="p-badge p-badge-neutral">0 Theme write scopes</span>`
     ].join("");
   }
 }
@@ -574,18 +791,18 @@ function renderTokensAndSetup() {
   const tokens = ov.tokens || [];
   if (tbody) {
     if (tokens.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="5" class="muted">No API tokens minted yet. Create one above to connect Claude Code or Cursor.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" class="p-empty-cell">No API tokens minted yet. Create one above to connect Claude Code or Cursor.</td></tr>`;
     } else {
       tbody.innerHTML = tokens
         .map(
           (t) => `
           <tr>
-            <td><strong>${escapeHtml(t.label || "API Token")}</strong></td>
+            <td class="p-cell-primary">${escapeHtml(t.label || "API token")}</td>
             <td class="mono">${escapeHtml(t.prefix || "-")}</td>
-            <td class="small muted">${escapeHtml(formatTime(t.createdAt))}</td>
-            <td>${t.active ? `<span class="pill pill-emerald">Active</span>` : `<span class="pill pill-neutral">Revoked</span>`}</td>
+            <td class="p-cell-sub">${escapeHtml(formatTime(t.createdAt))}</td>
+            <td>${t.active ? `<span class="p-badge p-badge-success"><span class="p-dot p-dot-success"></span>Active</span>` : `<span class="p-badge p-badge-neutral">Revoked</span>`}</td>
             <td class="col-right">
-              <button type="button" class="btn btn-danger-outline btn-sm" data-action="revoke-token" data-token-id="${escapeHtml(t.id)}" ${t.active ? "" : "disabled"}>
+              <button type="button" class="p-btn p-btn-critical-outline p-btn-sm" data-action="revoke-token" data-token-id="${escapeHtml(t.id)}" ${t.active ? "" : "disabled"}>
                 ${t.active ? "Revoke" : "Revoked"}
               </button>
             </td>
@@ -625,30 +842,34 @@ function renderTokensAndSetup() {
   const planList = Object.values(plansObj);
   if (pricingGrid && planList.length > 0) {
     pricingGrid.innerHTML = planList
-      .map(
-        (p) => `
-        <div class="pricing-card">
-          <div class="pricing-name">${escapeHtml(p.name)}</div>
-          <div class="pricing-price mono">${escapeHtml(p.priceLabel)}</div>
-          <div class="pricing-meta">${escapeHtml(p.maxStores)} store(s) / ${escapeHtml(p.trialDays)}-day free trial</div>
-          <ul class="pricing-list">
-            ${(p.highlights || []).map((h) => `<li>${escapeHtml(h)}</li>`).join("")}
-          </ul>
-        </div>`
-      )
+      .map((p) => {
+        const isPro = p.id === "pro";
+        return `
+          <div class="p-pricing-card ${isPro ? "p-pricing-card-featured" : ""}">
+            <div class="p-pricing-top">
+              <span class="p-pricing-name">${escapeHtml(p.name)}</span>
+              ${isPro ? `<span class="p-badge p-badge-info">Most popular</span>` : `<span class="p-badge p-badge-neutral">${escapeHtml(p.trialDays)}-day trial</span>`}
+            </div>
+            <div class="p-pricing-price mono">${escapeHtml(p.priceLabel)}</div>
+            <div class="p-pricing-meta">${escapeHtml(p.maxStores)} Shopify store(s) / ${escapeHtml(p.trialDays)}-day free trial</div>
+            <ul class="p-pricing-list">
+              ${(p.highlights || []).map((h) => `<li>${escapeHtml(h)}</li>`).join("")}
+            </ul>
+          </div>`;
+      })
       .join("");
   }
 }
 
-function renderAll() {
+function renderAll(forcePolicyReset = false) {
   renderHeaderAndKpis();
   renderPlans();
   renderSnapshots();
-  renderPolicyForm();
+  renderPolicyForm(forcePolicyReset);
   renderTokensAndSetup();
 }
 
-async function refreshData() {
+async function refreshData(forcePolicyReset = false) {
   const res = await apiRequest("GET", "/api/overview");
   if (!res.ok) {
     showToast(res.data?.error || "Failed to load ShopFoil overview", "err");
@@ -663,7 +884,7 @@ async function refreshData() {
     }
   }
 
-  renderAll();
+  renderAll(forcePolicyReset);
 }
 
 function pickScenarioUpdates(scenario) {
@@ -685,26 +906,30 @@ function pickScenarioUpdates(scenario) {
       return [];
     }
     const nextPrice = Math.max(100, Math.round(target.priceCents * 0.95));
-    return [
-      {
-        variantId: target.variantId,
-        priceCents: nextPrice
-      }
-    ];
+    return [{ variantId: target.variantId, priceCents: nextPrice }];
   }
 
   const multiplier = scenario === "drop45" ? 0.55 : scenario === "drop15" ? 0.85 : 1.05;
-  const picks = (safe.length >= 2 ? safe.slice(0, 2) : variants.slice(0, 2));
-  return picks.map((v) => {
-    const nextPrice = Math.max(100, Math.round(v.priceCents * multiplier));
-    return {
-      variantId: v.variantId,
-      priceCents: nextPrice
-    };
-  });
+  const picks = safe.length >= 2 ? safe.slice(0, 2) : variants.slice(0, 2);
+  return picks.map((v) => ({
+    variantId: v.variantId,
+    priceCents: Math.max(100, Math.round(v.priceCents * multiplier))
+  }));
+}
+
+function closeSimulatePopover() {
+  const pop = document.getElementById("simulate-popover");
+  const btn = document.getElementById("btn-simulate-menu");
+  if (pop) {
+    pop.classList.add("hidden");
+  }
+  if (btn) {
+    btn.setAttribute("aria-expanded", "false");
+  }
 }
 
 async function runDemoScenario(scenario) {
+  closeSimulatePopover();
   if (state.catalogVariants.length === 0) {
     await refreshData();
   }
@@ -735,8 +960,11 @@ async function runDemoScenario(scenario) {
   const status = res.data?.status || res.data?.decision || "PLANNED";
   const toastKind = status === "DENIED" ? "err" : status === "PENDING_APPROVAL" ? "warn" : "ok";
   showToast(`Dry-run complete: ${status} (${res.data?.planId || "new plan"})`, toastKind);
+
   state.planFilter = "ALL";
+  state.selectedPlanId = res.data?.planId || null;
   syncFilterChips();
+  switchTab("approvals");
   await refreshData();
 }
 
@@ -747,8 +975,22 @@ function syncFilterChips() {
 }
 
 function switchTab(tabName) {
+  if (!TAB_HEADER_META[tabName]) {
+    return;
+  }
   state.activeTab = tabName;
-  document.querySelectorAll(".tab").forEach((btn) => {
+
+  const meta = TAB_HEADER_META[tabName];
+  const titleEl = document.getElementById("page-title");
+  const subEl = document.getElementById("page-subtitle");
+  if (titleEl) {
+    titleEl.textContent = meta.title;
+  }
+  if (subEl) {
+    subEl.textContent = meta.subtitle;
+  }
+
+  document.querySelectorAll(".subnav-tab").forEach((btn) => {
     const active = btn.dataset.tab === tabName;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", active ? "true" : "false");
@@ -793,9 +1035,31 @@ async function copyText(text, label) {
   }
 }
 
+async function savePolicyForm() {
+  const form = document.getElementById("policy-form");
+  if (!form) {
+    return;
+  }
+  const patch = readPolicyFormPatch(form);
+  const res = await apiRequest("PUT", "/api/policy", patch);
+  if (res.ok) {
+    showToast("Saved store guardrails", "ok");
+    await refreshData(true);
+  } else {
+    showToast(res.data?.error || "Failed to save policy", "err");
+  }
+}
+
 async function handleActionClick(target) {
   const action = target.dataset.action;
   if (!action) {
+    return;
+  }
+
+  if (action === "toggle-plan") {
+    const planId = target.dataset.planId;
+    state.selectedPlanId = state.selectedPlanId === planId ? "" : planId;
+    renderPlans();
     return;
   }
 
@@ -878,21 +1142,23 @@ async function handleActionClick(target) {
 
   if (action === "verify-receipt") {
     const receiptId = target.dataset.receiptId;
+    const snapshotId = target.dataset.snapshotId;
     const res = await apiRequest("POST", "/api/receipts/verify", { receiptId });
-    const inlineBanner = document.getElementById(`verify-inline-${receiptId}`);
     if (res.ok && res.data?.valid) {
-      const msg = `VALID Ed25519 signature (payloadHashMatches=${String(res.data.payloadHashMatches)}, signatureValid=${String(res.data.signatureValid)})`;
-      if (inlineBanner) {
-        inlineBanner.textContent = msg;
-        inlineBanner.className = "verify-banner ok";
+      const msg = `Valid Ed25519 signature (payloadHashMatches=${String(res.data.payloadHashMatches)}, signatureValid=${String(res.data.signatureValid)})`;
+      state.inlineVerifyResults[receiptId] = { valid: true, message: msg };
+      if (snapshotId) {
+        state.selectedSnapshotId = snapshotId;
       }
+      renderSnapshots();
       showToast(`Receipt ${receiptId} signature verified`, "ok");
     } else {
-      const msg = `INVALID receipt signature: ${res.data?.reason || res.data?.error || "verification failed"}`;
-      if (inlineBanner) {
-        inlineBanner.textContent = msg;
-        inlineBanner.className = "verify-banner fail";
+      const msg = `Invalid receipt signature: ${res.data?.reason || res.data?.error || "verification failed"}`;
+      state.inlineVerifyResults[receiptId] = { valid: false, message: msg };
+      if (snapshotId) {
+        state.selectedSnapshotId = snapshotId;
       }
+      renderSnapshots();
       showToast(msg, "err");
     }
     return;
@@ -922,12 +1188,30 @@ async function handleActionClick(target) {
 }
 
 function bindEvents() {
-  document.querySelectorAll(".tab").forEach((btn) => {
+  document.querySelectorAll(".subnav-tab").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  document.querySelectorAll("[data-nav-tab]").forEach((link) => {
+    link.addEventListener("click", (e) => {
+      e.preventDefault();
+      switchTab(link.dataset.navTab);
+    });
   });
 
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
     refreshData().then(() => showToast("Refreshed ledger state", "ok"));
+  });
+
+  const simBtn = document.getElementById("btn-simulate-menu");
+  const simPop = document.getElementById("simulate-popover");
+  simBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const isHidden = simPop?.classList.contains("hidden");
+    if (simPop) {
+      simPop.classList.toggle("hidden", !isHidden);
+      simBtn.setAttribute("aria-expanded", isHidden ? "true" : "false");
+    }
   });
 
   document.getElementById("btn-toggle-drift")?.addEventListener("click", async () => {
@@ -936,8 +1220,8 @@ function bindEvents() {
       const enabled = Boolean(res.data?.driftEnabled);
       showToast(
         enabled
-          ? "Simulated silent_price_drift ENABLED: next committed price update will trigger read-back drift detection"
-          : "Simulated silent_price_drift DISABLED: read-back restored to normal",
+          ? "Read-back drift fault enabled: next committed price update will trigger drift detection"
+          : "Read-back drift fault disabled: read-back restored to normal",
         enabled ? "warn" : "ok"
       );
       await refreshData();
@@ -958,6 +1242,11 @@ function bindEvents() {
     });
   });
 
+  document.getElementById("plan-search-input")?.addEventListener("input", (e) => {
+    state.planSearch = e.currentTarget.value || "";
+    renderPlans();
+  });
+
   document.querySelectorAll("[data-client]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.selectedClient = btn.dataset.client;
@@ -968,43 +1257,28 @@ function bindEvents() {
     });
   });
 
-  document.getElementById("policy-form")?.addEventListener("submit", async (e) => {
+  const policyForm = document.getElementById("policy-form");
+  policyForm?.addEventListener("input", updateSaveBarVisibility);
+  policyForm?.addEventListener("change", updateSaveBarVisibility);
+  policyForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const form = e.currentTarget;
-    const splitCsv = (str) =>
-      String(str || "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
+    await savePolicyForm();
+  });
 
-    const patch = {
-      maxPriceDropPct: Number(form.elements.maxPriceDropPct.value),
-      maxPriceIncreasePct: Number(form.elements.maxPriceIncreasePct.value),
-      minPriceCents: Math.round(Number(form.elements.minPriceUsd.value) * 100),
-      maxEntitiesPerBatch: Number(form.elements.maxEntitiesPerBatch.value),
-      maxDiscountPct: Number(form.elements.maxDiscountPct.value),
-      approvalPriceDropPct: Number(form.elements.approvalPriceDropPct.value),
-      approvalThresholdEntities: Number(form.elements.approvalThresholdEntities.value),
-      protectedTags: splitCsv(form.elements.protectedTags.value),
-      protectedCollectionHandles: splitCsv(form.elements.protectedCollectionHandles.value),
-      requireHumanApprovalAllWrites: Boolean(form.elements.requireHumanApprovalAllWrites.checked),
-      allowArchivedDeletion: Boolean(form.elements.allowArchivedDeletion.checked)
-    };
+  document.getElementById("btn-savebar-save")?.addEventListener("click", () => {
+    savePolicyForm();
+  });
 
-    const res = await apiRequest("PUT", "/api/policy", patch);
-    if (res.ok) {
-      showToast("Saved store guardrails", "ok");
-      await refreshData();
-    } else {
-      showToast(res.data?.error || "Failed to save policy", "err");
-    }
+  document.getElementById("btn-savebar-discard")?.addEventListener("click", () => {
+    populatePolicyForm(state.overview?.policy || DEFAULT_POLICY_FALLBACK);
+    showToast("Discarded unsaved policy changes", "ok");
   });
 
   document.getElementById("btn-policy-defaults")?.addEventListener("click", async () => {
     const res = await apiRequest("PUT", "/api/policy", DEFAULT_POLICY_FALLBACK);
     if (res.ok) {
       showToast("Reset store guardrails to defaults", "ok");
-      await refreshData();
+      await refreshData(true);
     } else {
       showToast(res.data?.error || "Failed to reset policy", "err");
     }
@@ -1045,13 +1319,35 @@ function bindEvents() {
     copyText(text, "MCP JSON config");
   });
 
-  // Delegated actions for plans, snapshots, tokens
+  // Delegated actions for tables, rows, popovers, and modal
   document.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-action]");
-    if (btn) {
-      handleActionClick(btn);
+    if (!e.target.closest("#simulate-menu-wrap")) {
+      closeSimulatePopover();
+    }
+
+    const actionBtn = e.target.closest("[data-action]");
+    if (actionBtn) {
+      e.stopPropagation();
+      handleActionClick(actionBtn);
       return;
     }
+
+    const planRow = e.target.closest("[data-select-plan]");
+    if (planRow) {
+      const id = planRow.dataset.selectPlan;
+      state.selectedPlanId = state.selectedPlanId === id ? "" : id;
+      renderPlans();
+      return;
+    }
+
+    const snapRow = e.target.closest("[data-select-snapshot]");
+    if (snapRow) {
+      const id = snapRow.dataset.selectSnapshot;
+      state.selectedSnapshotId = state.selectedSnapshotId === id ? "" : id;
+      renderSnapshots();
+      return;
+    }
+
     if (e.target.closest("[data-close-modal='true']")) {
       closeReceiptModal();
     }
@@ -1061,6 +1357,7 @@ function bindEvents() {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       closeReceiptModal();
+      closeSimulatePopover();
     }
   });
 
@@ -1092,14 +1389,14 @@ function bindEvents() {
     const banner = document.getElementById("modal-verify-result");
     const res = await apiRequest("POST", "/api/receipts/verify", { receipt: state.modalReceipt });
     if (res.ok && res.data?.valid) {
-      banner.textContent = `VALID Ed25519 signature (payloadHashMatches=${String(res.data.payloadHashMatches)}, signatureValid=${String(res.data.signatureValid)})`;
-      banner.className = "verify-banner ok";
+      banner.textContent = `Valid Ed25519 signature (payloadHashMatches=${String(res.data.payloadHashMatches)}, signatureValid=${String(res.data.signatureValid)})`;
+      banner.className = "p-banner p-banner-success";
     } else {
-      banner.textContent = `INVALID signature: ${res.data?.reason || res.data?.error || "verification failed"}`;
-      banner.className = "verify-banner fail";
+      banner.textContent = `Invalid signature: ${res.data?.reason || res.data?.error || "verification failed"}`;
+      banner.className = "p-banner p-banner-critical";
     }
   });
 }
 
 bindEvents();
-refreshData();
+refreshData(true);

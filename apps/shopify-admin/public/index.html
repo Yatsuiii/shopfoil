@@ -4,341 +4,551 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ShopFoil | Shopify Admin Guardrails &amp; Rollback Ledger</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" />
   <!--SHOPFOIL_APP_BRIDGE-->
   <link rel="stylesheet" href="/styles.css" />
   <!--SHOPFOIL_BOOT-->
 </head>
 <body>
-  <div class="shell">
-    <header class="topbar">
-      <div class="topbar-left">
-        <div class="brand">
-          <svg class="brand-mark" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true">
-            <rect x="2" y="2" width="20" height="20" rx="5" stroke="currentColor" stroke-width="1.75" />
-            <path d="M7 9h10M7 13h6M7 17h4" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
-            <circle cx="16.5" cy="15.5" r="2.5" fill="#127A4E" />
-          </svg>
-          <div>
-            <div class="brand-row">
-              <h1 class="brand-name">ShopFoil</h1>
-              <span id="mode-pill" class="pill pill-neutral">Loading</span>
-            </div>
-            <p class="brand-sub">
-              <span id="shop-domain" class="mono">...</span>
-              <span class="sep">/</span>
-              <span id="api-version" class="mono">GraphQL 2026-01</span>
-            </p>
-          </div>
-        </div>
+  <!-- Native Shopify App Bridge sidebar navigation (hidden outside Shopify Admin iframe) -->
+  <ui-nav-menu class="app-bridge-nav" aria-hidden="true">
+    <a href="#approvals" rel="home" data-nav-tab="approvals">Approvals &amp; Dry-Run Diffs</a>
+    <a href="#snapshots" data-nav-tab="snapshots">Snapshots &amp; 1-Click Rollback</a>
+    <a href="#policy" data-nav-tab="policy">Store Guardrails</a>
+    <a href="#connect" data-nav-tab="connect">Connect Claude Code / Cursor</a>
+  </ui-nav-menu>
+
+  <!-- Polaris Contextual Save Bar (visible when Store Guardrails form has unsaved edits) -->
+  <div id="save-bar" class="save-bar hidden" role="region" aria-label="Unsaved changes">
+    <div class="save-bar-inner">
+      <div class="save-bar-left">
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+          <circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.5" />
+          <path d="M10 6.5v4.2M10 13.5h.01" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
+        </svg>
+        <span>Unsaved changes</span>
+      </div>
+      <div class="save-bar-actions">
+        <button type="button" id="btn-savebar-discard" class="p-btn p-btn-savebar-discard">Discard</button>
+        <button type="button" id="btn-savebar-save" class="p-btn p-btn-savebar-save">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sub-navigation chrome aligned to Shopify Admin embedded page -->
+  <div class="subnav-bar">
+    <div class="subnav-inner">
+      <div class="subnav-brand">
+        <svg class="brand-mark" viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="17" height="17" rx="4.5" fill="#303030" />
+          <path d="M5.75 7.25h8.5M5.75 10.25h5.25M5.75 13.25h3.5" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" />
+          <circle cx="13.75" cy="12.75" r="2.25" fill="#4ADE80" />
+        </svg>
+        <span class="subnav-brand-name">ShopFoil</span>
+        <span id="shop-domain" class="subnav-shop mono">...</span>
       </div>
 
-      <div class="topbar-right">
-        <div id="drift-control" class="drift-control hidden">
-          <button id="btn-toggle-drift" type="button" class="btn btn-subtle btn-sm" aria-pressed="false">
-            <span id="drift-dot" class="status-dot dot-ok" aria-hidden="true"></span>
-            <span id="drift-label">Read-Back: Normal</span>
-          </button>
+      <nav class="subnav-tabs" role="tablist" aria-label="ShopFoil sections">
+        <button class="subnav-tab active" role="tab" aria-selected="true" aria-controls="panel-approvals" id="tab-approvals" data-tab="approvals" type="button">
+          <span>Approvals &amp; Dry-Run Diffs</span>
+          <span id="badge-approvals" class="tab-pill mono">0</span>
+        </button>
+        <button class="subnav-tab" role="tab" aria-selected="false" aria-controls="panel-snapshots" id="tab-snapshots" data-tab="snapshots" type="button">
+          <span>Snapshots &amp; 1-Click Rollback</span>
+          <span id="badge-snapshots" class="tab-pill mono">0</span>
+        </button>
+        <button class="subnav-tab" role="tab" aria-selected="false" aria-controls="panel-policy" id="tab-policy" data-tab="policy" type="button">
+          <span>Store Guardrails</span>
+        </button>
+        <button class="subnav-tab" role="tab" aria-selected="false" aria-controls="panel-connect" id="tab-connect" data-tab="connect" type="button">
+          <span>Connect Claude Code / Cursor</span>
+        </button>
+      </nav>
+    </div>
+  </div>
+
+  <div class="p-page">
+    <!-- Polaris Page Header -->
+    <header class="p-page-header">
+      <div class="p-page-title-group">
+        <div class="p-page-title-row">
+          <h1 id="page-title" class="p-page-title">Approvals &amp; dry-run diffs</h1>
+          <span id="mode-pill" class="p-badge p-badge-neutral">Loading</span>
+          <span id="api-version" class="p-badge p-badge-neutral mono">GraphQL 2026-01</span>
         </div>
-        <button id="btn-refresh" type="button" class="btn btn-subtle btn-sm">Refresh</button>
+        <p id="page-subtitle" class="p-page-subtitle">
+          Pre-write dry-run diffs, deterministic policy guardrails, read-back verification, and 1-click rollback.
+        </p>
+      </div>
+
+      <div class="p-page-actions">
+        <button id="btn-refresh" type="button" class="p-btn p-btn-secondary">Refresh</button>
+        <div id="simulate-menu-wrap" class="p-popover-wrap hidden">
+          <button
+            id="btn-simulate-menu"
+            type="button"
+            class="p-btn p-btn-primary"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="simulate-popover"
+          >
+            <span>Simulate dry-run</span>
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <path d="M4.5 6.5L8 10l3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <div id="simulate-popover" class="p-popover hidden" role="menu" aria-labelledby="btn-simulate-menu">
+            <div class="p-popover-section-label">Run live dry-run preview (0 writes)</div>
+            <button type="button" class="p-menu-item" role="menuitem" data-scenario="drop45">
+              <span class="p-menu-item-main">-45% price drop</span>
+              <span class="p-badge p-badge-critical">Denied</span>
+            </button>
+            <button type="button" class="p-menu-item" role="menuitem" data-scenario="drop15">
+              <span class="p-menu-item-main">-15% price drop</span>
+              <span class="p-badge p-badge-warning">Needs approval</span>
+            </button>
+            <button type="button" class="p-menu-item" role="menuitem" data-scenario="up5">
+              <span class="p-menu-item-main">+5% price update</span>
+              <span class="p-badge p-badge-success">Allowed</span>
+            </button>
+            <button type="button" class="p-menu-item" role="menuitem" data-scenario="vip">
+              <span class="p-menu-item-main">VIP-locked SKU edit</span>
+              <span class="p-badge p-badge-critical">Denied</span>
+            </button>
+          </div>
+        </div>
       </div>
     </header>
 
-    <section class="kpi-strip" aria-label="Ledger summary">
-      <div class="kpi-card">
-        <div class="kpi-label">Pending Approvals</div>
-        <div id="kpi-pending" class="kpi-value mono">0</div>
-        <div class="kpi-note">Awaiting merchant sign-off</div>
+    <!-- Slim Polaris Info Banner in Demo Sandbox with inline Matrixify-style drift toggle -->
+    <div id="demo-banner" class="p-banner p-banner-info hidden" role="status">
+      <div class="p-banner-icon" aria-hidden="true">
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+          <circle cx="10" cy="10" r="8" fill="#005BD3" />
+          <path d="M10 9v4.5M10 6.5h.01" stroke="#FFFFFF" stroke-width="1.75" stroke-linecap="round" />
+        </svg>
       </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Blocked by Guardrails</div>
-        <div id="kpi-denied" class="kpi-value mono">0</div>
-        <div class="kpi-note">Stopped before mutation (0 writes)</div>
+      <div class="p-banner-body">
+        <span class="p-banner-text">
+          <strong>Sandbox store active.</strong> Connected to the 18-SKU mock Shopify GraphQL 2026-01 catalog. Previews execute zero mutations.
+        </span>
       </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Verified Receipts</div>
-        <div id="kpi-verified" class="kpi-value mono">0</div>
-        <div class="kpi-note" id="kpi-verified-note">Ed25519 signed &amp; read-back matched</div>
+      <div class="p-banner-actions">
+        <button id="btn-toggle-drift" type="button" class="p-btn p-btn-secondary p-btn-sm" aria-pressed="false">
+          <span id="drift-dot" class="p-dot p-dot-success" aria-hidden="true"></span>
+          <span id="drift-label">Simulate read-back drift: Off</span>
+        </button>
       </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Rollback-Ready Snapshots</div>
-        <div id="kpi-snapshots" class="kpi-value mono">0</div>
-        <div class="kpi-note">Pre-write state captured</div>
+    </div>
+
+    <!-- Polaris Toast Banner -->
+    <div id="toast-bar" class="p-toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- Unified Polaris 4-Column Metric Strip (1 single white card with hairline dividers) -->
+    <section class="p-card p-metric-strip" aria-label="Store ledger summary">
+      <div class="p-metric-cell">
+        <div class="p-metric-label">Pending approval</div>
+        <div class="p-metric-value-row">
+          <span id="kpi-pending" class="p-metric-value mono">0</span>
+          <span id="kpi-pending-badge" class="p-badge p-badge-neutral hidden">Action needed</span>
+        </div>
+        <div class="p-metric-sub">Awaiting merchant sign-off</div>
+      </div>
+      <div class="p-metric-cell">
+        <div class="p-metric-label">Blocked writes</div>
+        <div class="p-metric-value-row">
+          <span id="kpi-denied" class="p-metric-value mono">0</span>
+        </div>
+        <div class="p-metric-sub">Stopped before mutation (0 writes)</div>
+      </div>
+      <div class="p-metric-cell">
+        <div class="p-metric-label">Verified receipts</div>
+        <div class="p-metric-value-row">
+          <span id="kpi-verified" class="p-metric-value mono">0</span>
+        </div>
+        <div id="kpi-verified-note" class="p-metric-sub">Ed25519 signed &amp; read-back matched</div>
+      </div>
+      <div class="p-metric-cell">
+        <div class="p-metric-label">Rollback snapshots</div>
+        <div class="p-metric-value-row">
+          <span id="kpi-snapshots" class="p-metric-value mono">0</span>
+        </div>
+        <div class="p-metric-sub">Pre-write state ready to restore</div>
       </div>
     </section>
 
-    <div id="toast-bar" class="toast hidden" role="status" aria-live="polite"></div>
-
-    <nav class="tabs" role="tablist" aria-label="ShopFoil sections">
-      <button class="tab active" role="tab" aria-selected="true" aria-controls="panel-approvals" id="tab-approvals" data-tab="approvals" type="button">
-        Approvals &amp; Dry-Run Diffs
-        <span id="badge-approvals" class="tab-count mono">0</span>
-      </button>
-      <button class="tab" role="tab" aria-selected="false" aria-controls="panel-snapshots" id="tab-snapshots" data-tab="snapshots" type="button">
-        Snapshots &amp; 1-Click Rollback
-        <span id="badge-snapshots" class="tab-count mono">0</span>
-      </button>
-      <button class="tab" role="tab" aria-selected="false" aria-controls="panel-policy" id="tab-policy" data-tab="policy" type="button">
-        Store Guardrails
-      </button>
-      <button class="tab" role="tab" aria-selected="false" aria-controls="panel-connect" id="tab-connect" data-tab="connect" type="button">
-        Connect Claude Code / Cursor
-      </button>
-    </nav>
-
-    <main class="main">
-      <!-- Tab 1: Approvals & Dry-Run Diffs -->
+    <main class="p-main">
+      <!-- Tab 1: Approvals & Dry-Run Diffs (Polaris IndexTable + Expandable Diff Inspector) -->
       <section id="panel-approvals" class="panel" role="tabpanel" aria-labelledby="tab-approvals">
-        <div id="demo-launcher" class="card launcher-card hidden">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">Live Dry-Run Scenario Launcher</h2>
-              <p class="card-desc">
-                Run real dry-run previews against the 18-SKU mock Shopify GraphQL store. Previews execute zero mutations.
-              </p>
+        <div class="p-card p-card-flush">
+          <div class="p-index-filters">
+            <div class="p-filter-tabs" role="group" aria-label="Filter plans by status">
+              <button type="button" class="p-filter-tab active" data-filter="ALL">All</button>
+              <button type="button" class="p-filter-tab" data-filter="PENDING_APPROVAL">Pending approval</button>
+              <button type="button" class="p-filter-tab" data-filter="PLANNED">Ready</button>
+              <button type="button" class="p-filter-tab" data-filter="DENIED">Blocked</button>
+              <button type="button" class="p-filter-tab" data-filter="COMMITTED">Committed</button>
+              <button type="button" class="p-filter-tab" data-filter="REJECTED">Rejected</button>
             </div>
-            <span class="pill pill-neutral mono">Demo Mode</span>
-          </div>
-          <div class="launcher-actions">
-            <button type="button" class="btn btn-danger-outline" data-scenario="drop45">
-              Preview -45% Price Drop (DENY)
-            </button>
-            <button type="button" class="btn btn-amber-outline" data-scenario="drop15">
-              Preview -15% Price Drop (NEEDS APPROVAL)
-            </button>
-            <button type="button" class="btn btn-emerald-outline" data-scenario="up5">
-              Preview +5% Price Update (ALLOW)
-            </button>
-            <button type="button" class="btn btn-danger-outline" data-scenario="vip">
-              Preview VIP-Locked SKU Edit (DENY)
-            </button>
-          </div>
-        </div>
-
-        <div class="toolbar">
-          <div class="filter-group" role="group" aria-label="Filter plans by status">
-            <button type="button" class="chip active" data-filter="ALL">All</button>
-            <button type="button" class="chip" data-filter="PENDING_APPROVAL">Pending Approval</button>
-            <button type="button" class="chip" data-filter="PLANNED">Ready to Commit</button>
-            <button type="button" class="chip" data-filter="DENIED">Denied</button>
-            <button type="button" class="chip" data-filter="COMMITTED">Committed</button>
-            <button type="button" class="chip" data-filter="REJECTED">Rejected</button>
-          </div>
-          <div id="plans-count-label" class="muted mono small">0 plans</div>
-        </div>
-
-        <div id="plans-list" class="stack"></div>
-      </section>
-
-      <!-- Tab 2: Snapshots & 1-Click Rollback -->
-      <section id="panel-snapshots" class="panel hidden" role="tabpanel" aria-labelledby="tab-snapshots">
-        <div class="card-head compact-head">
-          <div>
-            <h2 class="card-title">Execution Snapshots &amp; Signed Receipts</h2>
-            <p class="card-desc">
-              Every committed mutation saves an immutable pre-write snapshot, runs an independent GraphQL read-back check, and signs an Ed25519 receipt.
-            </p>
-          </div>
-        </div>
-        <div id="snapshots-list" class="stack"></div>
-      </section>
-
-      <!-- Tab 3: Store Guardrails -->
-      <section id="panel-policy" class="panel hidden" role="tabpanel" aria-labelledby="tab-policy">
-        <form id="policy-form" class="card form-card">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">Deterministic Store Guardrails</h2>
-              <p class="card-desc">
-                Evaluated on every dry-run plan before any Shopify Admin GraphQL mutation is allowed.
-              </p>
-            </div>
-            <div class="head-actions">
-              <button type="button" id="btn-policy-defaults" class="btn btn-subtle btn-sm">Reset Defaults</button>
-              <button type="submit" id="btn-policy-save" class="btn btn-primary btn-sm">Save Guardrails</button>
+            <div class="p-search-wrap">
+              <svg class="p-search-icon" viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+                <circle cx="9" cy="9" r="5.75" stroke="currentColor" stroke-width="1.6" />
+                <path d="M13.5 13.5L17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+              </svg>
+              <input
+                type="search"
+                id="plan-search-input"
+                class="p-search-input"
+                placeholder="Search plan ID, SKU, or actor..."
+                aria-label="Search plans"
+              />
             </div>
           </div>
 
-          <div class="form-grid">
-            <label class="field">
-              <span class="field-label">Max Price Drop (%)</span>
-              <input type="number" name="maxPriceDropPct" min="0" max="100" step="1" required class="input mono" />
-              <span class="field-help">Hard DENY if any variant drops more than this percentage.</span>
-            </label>
-
-            <label class="field">
-              <span class="field-label">Max Price Increase (%)</span>
-              <input type="number" name="maxPriceIncreasePct" min="0" max="1000" step="1" required class="input mono" />
-              <span class="field-help">Hard DENY if any variant increases more than this percentage.</span>
-            </label>
-
-            <label class="field">
-              <span class="field-label">Minimum Price Floor (USD)</span>
-              <input type="number" name="minPriceUsd" min="0.01" step="0.01" required class="input mono" />
-              <span class="field-help">Stored as cents. Prevents accidental $0.00 or sub-floor pricing.</span>
-            </label>
-
-            <label class="field">
-              <span class="field-label">Max Entities Per Batch</span>
-              <input type="number" name="maxEntitiesPerBatch" min="1" max="500" step="1" required class="input mono" />
-              <span class="field-help">Hard DENY for oversized bulk writes.</span>
-            </label>
-
-            <label class="field">
-              <span class="field-label">Max Discount (%)</span>
-              <input type="number" name="maxDiscountPct" min="0" max="100" step="1" required class="input mono" />
-              <span class="field-help">Hard DENY for discount codes above this percentage.</span>
-            </label>
-
-            <label class="field">
-              <span class="field-label">Approval Price Drop Threshold (%)</span>
-              <input type="number" name="approvalPriceDropPct" min="0" max="100" step="1" required class="input mono" />
-              <span class="field-help">Price drops above this require human approval in Shopify Admin.</span>
-            </label>
-
-            <label class="field">
-              <span class="field-label">Approval Batch Size Threshold</span>
-              <input type="number" name="approvalThresholdEntities" min="1" max="500" step="1" required class="input mono" />
-              <span class="field-help">Changes affecting more entities than this require approval.</span>
-            </label>
-
-            <label class="field">
-              <span class="field-label">Protected Product Tags</span>
-              <input type="text" name="protectedTags" class="input mono" placeholder="vip-locked, map-enforced, do-not-discount" />
-              <span class="field-help">Comma-separated tags blocked from automated agent edits.</span>
-            </label>
-
-            <label class="field field-wide">
-              <span class="field-label">Protected Collection Handles</span>
-              <input type="text" name="protectedCollectionHandles" class="input mono" placeholder="flagship-locked" />
-              <span class="field-help">Comma-separated collection handles blocked from automated edits.</span>
-            </label>
-          </div>
-
-          <div class="checkbox-row">
-            <label class="check-label">
-              <input type="checkbox" name="requireHumanApprovalAllWrites" />
-              <span>Require human approval in Shopify Admin for all writes</span>
-            </label>
-            <label class="check-label">
-              <input type="checkbox" name="allowArchivedDeletion" />
-              <span>Allow agent plans to archive or delete catalog entities</span>
-            </label>
-          </div>
-        </form>
-
-        <div class="card scope-card">
-          <div class="card-head compact">
-            <div>
-              <h3 class="card-title">Granted Shopify Admin Scopes (Minimal Surface)</h3>
-              <p class="card-desc">GraphQL Admin API only. Zero Protected Customer Data scopes and zero theme write access in v1.</p>
-            </div>
-          </div>
-          <div id="scope-pills" class="pill-row"></div>
-        </div>
-      </section>
-
-      <!-- Tab 4: Connect Claude Code / Cursor -->
-      <section id="panel-connect" class="panel hidden" role="tabpanel" aria-labelledby="tab-connect">
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">Store MCP API Tokens</h2>
-              <p class="card-desc">
-                Mint scoped Bearer tokens for Claude Code, Cursor, or Claude Desktop. API tokens can preview and commit allowed plans, but can never self-approve plans that require human review.
-              </p>
-            </div>
-          </div>
-
-          <form id="token-form" class="inline-form">
-            <input type="text" id="token-label-input" class="input" placeholder="Token label (e.g. Claude Code MacBook)" maxlength="80" />
-            <button type="submit" class="btn btn-primary">Create API Token</button>
-          </form>
-
-          <div id="new-token-banner" class="secret-banner hidden">
-            <div class="secret-banner-head">
-              <strong>Copy this token now. It will not be shown again.</strong>
-              <button type="button" id="btn-copy-new-token" class="btn btn-subtle btn-sm">Copy Token</button>
-            </div>
-            <code id="new-token-value" class="secret-code mono"></code>
-          </div>
-
-          <div class="table-wrap">
-            <table class="ledger-table">
+          <div class="p-table-wrap">
+            <table class="p-index-table">
               <thead>
                 <tr>
-                  <th>Label</th>
-                  <th>Prefix</th>
+                  <th>Plan</th>
+                  <th>Target</th>
+                  <th class="col-right">Max delta</th>
+                  <th>Policy status</th>
                   <th>Created</th>
-                  <th>Status</th>
-                  <th class="col-right">Action</th>
+                  <th class="col-right">Actions</th>
                 </tr>
               </thead>
-              <tbody id="tokens-tbody"></tbody>
+              <tbody id="plans-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="p-table-footer">
+            <span id="plans-count-label" class="p-muted">0 plans</span>
+            <span class="p-muted">Select any row to inspect the full before/after SKU diff and guardrail rules.</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Snapshots & 1-Click Rollback (Polaris IndexTable) -->
+      <section id="panel-snapshots" class="panel hidden" role="tabpanel" aria-labelledby="tab-snapshots">
+        <div class="p-card p-card-flush">
+          <div class="p-card-toolbar">
+            <div>
+              <h2 class="p-section-title">Execution snapshots &amp; signed receipts</h2>
+              <p class="p-section-desc">
+                Every committed write captures a pre-write snapshot, verifies applied values via independent GraphQL read-back, and signs an Ed25519 receipt.
+              </p>
+            </div>
+            <span id="snapshots-count-label" class="p-muted mono">0 snapshots</span>
+          </div>
+
+          <div class="p-table-wrap">
+            <table class="p-index-table">
+              <thead>
+                <tr>
+                  <th>Snapshot</th>
+                  <th>Entities</th>
+                  <th>Read-back check</th>
+                  <th>Created</th>
+                  <th class="col-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="snapshots-tbody"></tbody>
             </table>
           </div>
         </div>
+      </section>
 
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">Quick MCP Setup</h2>
-              <p class="card-desc">Connect your AI coding agent using the official MIT-licensed MCP server package.</p>
+      <!-- Tab 3: Store Guardrails (Polaris Two-Column Layout.AnnotatedSection) -->
+      <section id="panel-policy" class="panel hidden" role="tabpanel" aria-labelledby="tab-policy">
+        <form id="policy-form" class="p-annotated-stack" novalidate>
+          <!-- Annotated Section 1: Price and discount guardrails -->
+          <div class="p-annotated-section">
+            <div class="p-annotated-aside">
+              <h2 class="p-section-title">Price and discount guardrails</h2>
+              <p class="p-section-desc">
+                Hard limits evaluated deterministically before any Shopify Admin GraphQL mutation is permitted. Violations block writes with zero mutations executed.
+              </p>
             </div>
-            <div class="filter-group" role="group" aria-label="Select MCP client">
-              <button type="button" class="chip active" data-client="claude-code">Claude Code</button>
-              <button type="button" class="chip" data-client="cursor">Cursor</button>
-              <button type="button" class="chip" data-client="claude-desktop">Claude Desktop</button>
+            <div class="p-card">
+              <div class="p-form-grid">
+                <label class="p-field">
+                  <span class="p-field-label">Max price drop</span>
+                  <div class="p-input-group">
+                    <input type="number" name="maxPriceDropPct" min="0" max="100" step="1" required class="p-input mono" />
+                    <span class="p-input-affix">%</span>
+                  </div>
+                  <span class="p-field-help">Deny plans dropping any variant beyond this percentage.</span>
+                </label>
+
+                <label class="p-field">
+                  <span class="p-field-label">Max price increase</span>
+                  <div class="p-input-group">
+                    <input type="number" name="maxPriceIncreasePct" min="0" max="1000" step="1" required class="p-input mono" />
+                    <span class="p-input-affix">%</span>
+                  </div>
+                  <span class="p-field-help">Deny plans raising any variant beyond this percentage.</span>
+                </label>
+
+                <label class="p-field">
+                  <span class="p-field-label">Minimum price floor</span>
+                  <div class="p-input-group">
+                    <span class="p-input-affix p-input-prefix">USD</span>
+                    <input type="number" name="minPriceUsd" min="0.01" step="0.01" required class="p-input mono" />
+                  </div>
+                  <span class="p-field-help">Stored in cents. Prevents accidental $0.00 or sub-floor pricing.</span>
+                </label>
+
+                <label class="p-field">
+                  <span class="p-field-label">Max discount</span>
+                  <div class="p-input-group">
+                    <input type="number" name="maxDiscountPct" min="0" max="100" step="1" required class="p-input mono" />
+                    <span class="p-input-affix">%</span>
+                  </div>
+                  <span class="p-field-help">Deny discount codes exceeding this percentage off.</span>
+                </label>
+              </div>
             </div>
           </div>
 
-          <div class="snippet-block">
-            <div class="snippet-head">
-              <span class="snippet-label">1-Line CLI Setup</span>
-              <button type="button" id="btn-copy-cli" class="btn btn-subtle btn-sm">Copy Command</button>
+          <hr class="p-divider" />
+
+          <!-- Annotated Section 2: Batch limits and human approval -->
+          <div class="p-annotated-section">
+            <div class="p-annotated-aside">
+              <h2 class="p-section-title">Batch limits and human approval</h2>
+              <p class="p-section-desc">
+                Control maximum batch blast radius and define when an AI agent must pause for explicit merchant approval in Shopify Admin.
+              </p>
             </div>
-            <pre id="snippet-cli" class="code-box mono"></pre>
+            <div class="p-card">
+              <div class="p-form-grid">
+                <label class="p-field">
+                  <span class="p-field-label">Max entities per batch</span>
+                  <div class="p-input-group">
+                    <input type="number" name="maxEntitiesPerBatch" min="1" max="500" step="1" required class="p-input mono" />
+                    <span class="p-input-affix">SKUs</span>
+                  </div>
+                  <span class="p-field-help">Hard deny for oversized bulk write batches.</span>
+                </label>
+
+                <label class="p-field">
+                  <span class="p-field-label">Approval price drop threshold</span>
+                  <div class="p-input-group">
+                    <input type="number" name="approvalPriceDropPct" min="0" max="100" step="1" required class="p-input mono" />
+                    <span class="p-input-affix">%</span>
+                  </div>
+                  <span class="p-field-help">Price drops above this require human approval.</span>
+                </label>
+
+                <label class="p-field">
+                  <span class="p-field-label">Approval batch size threshold</span>
+                  <div class="p-input-group">
+                    <input type="number" name="approvalThresholdEntities" min="1" max="500" step="1" required class="p-input mono" />
+                    <span class="p-input-affix">SKUs</span>
+                  </div>
+                  <span class="p-field-help">Changes touching more entities than this require approval.</span>
+                </label>
+              </div>
+
+              <div class="p-checkbox-stack">
+                <label class="p-checkbox">
+                  <input type="checkbox" name="requireHumanApprovalAllWrites" />
+                  <span>
+                    <span class="p-checkbox-title">Require human approval for all writes</span>
+                    <span class="p-field-help">Pause every agent plan in the Approvals queue before executing mutations.</span>
+                  </span>
+                </label>
+                <label class="p-checkbox">
+                  <input type="checkbox" name="allowArchivedDeletion" />
+                  <span>
+                    <span class="p-checkbox-title">Allow archiving or deleting catalog entities</span>
+                    <span class="p-field-help">Leave unchecked to block destructive status changes to ARCHIVED or DELETE.</span>
+                  </span>
+                </label>
+              </div>
+            </div>
           </div>
 
-          <div class="snippet-block">
-            <div class="snippet-head">
-              <span class="snippet-label">MCP Server Config JSON</span>
-              <button type="button" id="btn-copy-json" class="btn btn-subtle btn-sm">Copy JSON</button>
-            </div>
-            <pre id="snippet-json" class="code-box mono"></pre>
-          </div>
-        </div>
+          <hr class="p-divider" />
 
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">Shopify Managed Pricing Plans</h2>
-              <p class="card-desc">Transparent flat tiers billed through Shopify Managed Pricing. Every plan includes a 7-day free trial.</p>
+          <!-- Annotated Section 3: Protected catalog rules -->
+          <div class="p-annotated-section">
+            <div class="p-annotated-aside">
+              <h2 class="p-section-title">Protected catalog rules</h2>
+              <p class="p-section-desc">
+                Lock flagship collections and MAP-enforced or VIP products so automated agents can never modify their pricing or metadata.
+              </p>
+            </div>
+            <div class="p-card">
+              <div class="p-form-stack">
+                <label class="p-field">
+                  <span class="p-field-label">Protected product tags</span>
+                  <input type="text" name="protectedTags" class="p-input mono" placeholder="vip-locked, map-enforced, do-not-discount" />
+                  <span class="p-field-help">Comma-separated tags blocked from automated agent edits.</span>
+                </label>
+
+                <label class="p-field">
+                  <span class="p-field-label">Protected collection handles</span>
+                  <input type="text" name="protectedCollectionHandles" class="p-input mono" placeholder="flagship-locked" />
+                  <span class="p-field-help">Comma-separated collection handles blocked from automated edits.</span>
+                </label>
+              </div>
+
+              <div class="p-card-actions-bar">
+                <button type="button" id="btn-policy-defaults" class="p-btn p-btn-secondary">Reset defaults</button>
+                <button type="submit" id="btn-policy-save" class="p-btn p-btn-primary">Save guardrails</button>
+              </div>
             </div>
           </div>
-          <div id="pricing-grid" class="pricing-grid"></div>
+
+          <hr class="p-divider" />
+
+          <!-- Annotated Section 4: Shopify Admin API scopes -->
+          <div class="p-annotated-section">
+            <div class="p-annotated-aside">
+              <h2 class="p-section-title">Shopify Admin API scopes</h2>
+              <p class="p-section-desc">
+                ShopFoil uses Shopify GraphQL Admin API 2026-01 only, with zero Protected Customer Data (PCD) scopes and zero theme write access.
+              </p>
+            </div>
+            <div class="p-card">
+              <div id="scope-pills" class="p-badge-row"></div>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- Tab 4: Connect Claude Code / Cursor (Polaris Two-Column Layout.AnnotatedSection) -->
+      <section id="panel-connect" class="panel hidden" role="tabpanel" aria-labelledby="tab-connect">
+        <div class="p-annotated-stack">
+          <!-- Annotated Section 1: Store MCP API tokens -->
+          <div class="p-annotated-section">
+            <div class="p-annotated-aside">
+              <h2 class="p-section-title">Store MCP API tokens</h2>
+              <p class="p-section-desc">
+                Mint scoped Bearer tokens for Claude Code, Cursor, or Claude Desktop. API tokens can preview and commit allowed plans, but can never self-approve plans requiring merchant review.
+              </p>
+            </div>
+            <div class="p-card p-card-flush">
+              <div class="p-card-pad">
+                <form id="token-form" class="p-inline-form">
+                  <input
+                    type="text"
+                    id="token-label-input"
+                    class="p-input"
+                    placeholder="Token label (e.g. Claude Code MacBook)"
+                    maxlength="80"
+                    aria-label="Token label"
+                  />
+                  <button type="submit" class="p-btn p-btn-primary">Create API token</button>
+                </form>
+
+                <div id="new-token-banner" class="p-banner p-banner-warning hidden" role="alert">
+                  <div class="p-banner-body">
+                    <div class="p-secret-head">
+                      <strong>Copy this token now. It will not be shown again.</strong>
+                      <button type="button" id="btn-copy-new-token" class="p-btn p-btn-secondary p-btn-sm">Copy token</button>
+                    </div>
+                    <code id="new-token-value" class="p-secret-code mono"></code>
+                  </div>
+                </div>
+              </div>
+
+              <div class="p-table-wrap">
+                <table class="p-index-table">
+                  <thead>
+                    <tr>
+                      <th>Label</th>
+                      <th>Prefix</th>
+                      <th>Created</th>
+                      <th>Status</th>
+                      <th class="col-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tokens-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <hr class="p-divider" />
+
+          <!-- Annotated Section 2: Agent client configuration -->
+          <div class="p-annotated-section">
+            <div class="p-annotated-aside">
+              <h2 class="p-section-title">Agent client configuration</h2>
+              <p class="p-section-desc">
+                Connect your AI coding agent via the open-source MIT-licensed MCP server package. Every write automatically routes through your store guardrails.
+              </p>
+            </div>
+            <div class="p-card">
+              <div class="p-segmented" role="group" aria-label="Select MCP client">
+                <button type="button" class="p-seg-btn active" data-client="claude-code">Claude Code</button>
+                <button type="button" class="p-seg-btn" data-client="cursor">Cursor</button>
+                <button type="button" class="p-seg-btn" data-client="claude-desktop">Claude Desktop</button>
+              </div>
+
+              <div class="p-code-section">
+                <div class="p-code-head">
+                  <span class="p-field-label">1-line CLI setup</span>
+                  <button type="button" id="btn-copy-cli" class="p-btn p-btn-secondary p-btn-sm">Copy command</button>
+                </div>
+                <pre id="snippet-cli" class="p-code-block mono"></pre>
+              </div>
+
+              <div class="p-code-section">
+                <div class="p-code-head">
+                  <span class="p-field-label">MCP server config JSON</span>
+                  <button type="button" id="btn-copy-json" class="p-btn p-btn-secondary p-btn-sm">Copy JSON</button>
+                </div>
+                <pre id="snippet-json" class="p-code-block mono"></pre>
+              </div>
+            </div>
+          </div>
+
+          <hr class="p-divider" />
+
+          <!-- Section 3: Shopify Managed Pricing -->
+          <div class="p-pricing-section">
+            <div class="p-pricing-header">
+              <h2 class="p-section-title">Shopify Managed Pricing</h2>
+              <p class="p-section-desc">Flat monthly tiers billed natively through Shopify. Every plan includes a 7-day free trial.</p>
+            </div>
+            <div id="pricing-grid" class="p-pricing-grid"></div>
+          </div>
         </div>
       </section>
     </main>
   </div>
 
-  <!-- Receipt Inspector Modal -->
-  <div id="receipt-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="receipt-modal-title">
-    <div class="modal-backdrop" data-close-modal="true"></div>
-    <div class="modal-card">
-      <div class="modal-head">
+  <!-- Polaris Receipt Inspector Modal -->
+  <div id="receipt-modal" class="p-modal hidden" role="dialog" aria-modal="true" aria-labelledby="receipt-modal-title">
+    <div class="p-modal-backdrop" data-close-modal="true"></div>
+    <div class="p-modal-card">
+      <div class="p-modal-head">
         <div>
-          <h3 id="receipt-modal-title" class="card-title">Signed Ed25519 Receipt</h3>
-          <p id="receipt-modal-sub" class="card-desc mono"></p>
+          <h3 id="receipt-modal-title" class="p-section-title">Signed Ed25519 receipt</h3>
+          <p id="receipt-modal-sub" class="p-section-desc mono"></p>
         </div>
-        <div class="head-actions">
-          <button type="button" id="btn-modal-verify" class="btn btn-emerald-outline btn-sm">Verify Signature</button>
-          <button type="button" id="btn-modal-copy" class="btn btn-subtle btn-sm">Copy JSON</button>
-          <button type="button" id="btn-modal-download" class="btn btn-subtle btn-sm">Download .json</button>
-          <button type="button" id="btn-modal-close" class="btn btn-subtle btn-sm" aria-label="Close modal">Close</button>
+        <button type="button" id="btn-modal-close" class="p-icon-btn" aria-label="Close modal">
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+            <path d="M5.5 5.5l9 9M14.5 5.5l-9 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+      <div class="p-modal-body">
+        <div id="modal-verify-result" class="p-banner hidden"></div>
+        <pre id="receipt-json-pre" class="p-code-block mono p-modal-pre"></pre>
+      </div>
+      <div class="p-modal-footer">
+        <button type="button" id="btn-modal-verify" class="p-btn p-btn-secondary">Verify signature</button>
+        <div class="p-modal-footer-right">
+          <button type="button" id="btn-modal-copy" class="p-btn p-btn-secondary">Copy JSON</button>
+          <button type="button" id="btn-modal-download" class="p-btn p-btn-primary">Download .json</button>
         </div>
       </div>
-      <div id="modal-verify-result" class="verify-banner hidden"></div>
-      <pre id="receipt-json-pre" class="code-box mono modal-pre"></pre>
     </div>
   </div>
 
