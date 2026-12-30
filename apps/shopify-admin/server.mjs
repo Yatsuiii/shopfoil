@@ -33,7 +33,10 @@ import {
   renderTermsOfServiceHtml
 } from "./public-pages.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __dirname =
+  typeof import.meta.url === "string"
+    ? path.dirname(fileURLToPath(import.meta.url))
+    : ".";
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_BODY_BYTES = 1024 * 1024;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
@@ -1519,7 +1522,8 @@ async function runCli() {
 }
 
 const isDirectRun =
-  typeof process.argv[1] === "string" &&
+  typeof process.argv?.[1] === "string" &&
+  typeof import.meta.url === "string" &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isDirectRun) {

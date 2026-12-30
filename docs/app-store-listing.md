@@ -48,10 +48,10 @@ ShopFoil adds a safety layer between AI agents (Claude Code, Cursor, Claude Desk
 
 ## Listing URLs
 
-- **App URL:** `https://shopfoil.battyrises.workers.dev`
-- **Privacy Policy URL:** `https://shopfoil.battyrises.workers.dev/privacy`
-- **Support / FAQ URL:** `https://shopfoil.battyrises.workers.dev/support`
-- **Terms of Service URL:** `https://shopfoil.battyrises.workers.dev/terms`
+- **App URL:** `https://shopfoil.agentreceipts.tech`
+- **Privacy Policy URL:** `https://shopfoil.agentreceipts.tech/privacy`
+- **Support / FAQ URL:** `https://shopfoil.agentreceipts.tech/support`
+- **Terms of Service URL:** `https://shopfoil.agentreceipts.tech/terms`
 - **Support Email:** `support@agentreceipts.tech`
 
 ## Screencast Outline and Reviewer Test Instructions
@@ -80,7 +80,7 @@ STEP-BY-STEP REVIEWER VERIFICATION
    - Copy the generated sf_tok_... Bearer token (shown once).
 
 5. Test Dry-Run Preview, Hard Deny (0 Writes), and Human Approval
-   - Using either shopfoil-mcp (SHOPFOIL_URL=https://shopfoil.battyrises.workers.dev and SHOPFOIL_TOKEN=<token>) or a direct POST to /api/plans/preview with Authorization: Bearer <token>:
+   - Using either shopfoil-mcp (SHOPFOIL_URL=https://shopfoil.agentreceipts.tech and SHOPFOIL_TOKEN=<token>) or a direct POST to /api/plans/preview with Authorization: Bearer <token>:
      a) Submit a -45% price drop on a test variant. Confirm decision "DENY" / status "DENIED", verify it appears under "Approvals & Dry-Run Diffs" as "Blocked", and confirm 0 writes occurred in Shopify Admin Products.
      b) Submit a -15% price drop on a test variant. Confirm decision "NEEDS_APPROVAL" / status "PENDING_APPROVAL" with 0 writes. Confirm an API token attempting POST /api/plans/<planId>/approve receives HTTP 403 (tokens cannot self-approve).
      c) In Shopify Admin under "Approvals & Dry-Run Diffs", click the pending row to inspect the before/after SKU diff, then click "Approve & apply".

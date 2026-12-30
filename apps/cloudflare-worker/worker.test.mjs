@@ -13,7 +13,7 @@ import worker, { createWorkerHandler } from "./worker.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCHEMA_SQL = fs.readFileSync(path.join(__dirname, "schema.sql"), "utf8");
-const WORKER_ORIGIN = "https://shopfoil.battyrises.workers.dev";
+const WORKER_ORIGIN = "https://shopfoil.agentreceipts.tech";
 const TEST_API_KEY = "shp_worker_client_key_12345";
 const TEST_API_SECRET = "shpss_worker_secret_abcdef0123456789";
 

@@ -288,7 +288,7 @@ export function renderSupportPageHtml() {
           <pre>npx shopfoil-mcp --setup claude-code
 npx shopfoil-mcp --setup cursor
 npx shopfoil-mcp --setup claude-desktop</pre>
-          Provide your ShopFoil URL (<code>https://shopfoil.battyrises.workers.dev</code>) and the minted <code>SHOPFOIL_TOKEN</code>.
+          Provide your ShopFoil URL (<code>https://shopfoil.agentreceipts.tech</code>) and the minted <code>SHOPFOIL_TOKEN</code>.
         </li>
       </ol>
 
