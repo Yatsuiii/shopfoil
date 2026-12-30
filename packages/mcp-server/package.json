@@ -1,0 +1,31 @@
+{
+  "name": "@shopfoil/mcp-server",
+  "version": "0.1.0",
+  "description": "Plan-first Shopify Admin MCP server with dry-run diffs, deterministic guardrails, independent GraphQL read-back verification, and signed Ed25519 receipts.",
+  "license": "MIT",
+  "author": "Raghav Sharma",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "bin": {
+    "shopfoil-mcp": "./bin/shopfoil-mcp.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "index.mjs"
+  ],
+  "keywords": [
+    "mcp",
+    "shopify",
+    "model-context-protocol",
+    "guardrails",
+    "rollback",
+    "receipts"
+  ]
+}

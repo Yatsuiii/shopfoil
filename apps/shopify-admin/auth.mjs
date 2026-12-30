@@ -1,0 +1,332 @@
+import crypto from "node:crypto";
+
+export const PLANS = Object.freeze({
+  starter: Object.freeze({
+    id: "starter",
+    name: "Starter",
+    priceUsdMonthly: 19,
+    priceLabel: "$19/mo",
+    maxStores: 1,
+    trialDays: 7,
+    billingChannel: "Shopify Managed Pricing",
+    highlights: Object.freeze([
+      "1 Shopify store",
+      "7-day free trial",
+      "Pre-write dry-run diffs & guardrails",
+      "Ed25519 receipts & 1-click rollback"
+    ])
+  }),
+  pro: Object.freeze({
+    id: "pro",
+    name: "Pro",
+    priceUsdMonthly: 49,
+    priceLabel: "$49/mo",
+    maxStores: 5,
+    trialDays: 7,
+    billingChannel: "Shopify Managed Pricing",
+    highlights: Object.freeze([
+      "Up to 5 Shopify stores",
+      "7-day free trial",
+      "Multi-agent MCP API tokens",
+      "Approval queue & read-back drift detection"
+    ])
+  }),
+  agency: Object.freeze({
+    id: "agency",
+    name: "Agency",
+    priceUsdMonthly: 129,
+    priceLabel: "$129/mo",
+    maxStores: 25,
+    trialDays: 7,
+    billingChannel: "Shopify Managed Pricing",
+    highlights: Object.freeze([
+      "Up to 25 Shopify stores",
+      "7-day free trial",
+      "Per-store guardrail policies",
+      "Exportable Ed25519 audit ledger"
+    ])
+  })
+});
+
+const SHOP_DOMAIN_RE = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const HEX64_RE = /^[0-9a-f]{64}$/i;
+
+export function isValidShopDomain(shopDomain) {
+  if (typeof shopDomain !== "string") {
+    return false;
+  }
+  const normalized = shopDomain.trim().toLowerCase();
+  if (normalized.length === 0 || normalized.length > 253) {
+    return false;
+  }
+  return SHOP_DOMAIN_RE.test(normalized);
+}
+
+function timingSafeStringEqual(expected, provided) {
+  if (typeof expected !== "string" || typeof provided !== "string") {
+    return false;
+  }
+  const expectedBuf = Buffer.from(expected, "utf8");
+  const providedBuf = Buffer.from(provided, "utf8");
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+export function verifyShopifyWebhookHmac(rawBodyBuffer, hmacHeader, apiSecret) {
+  if (typeof apiSecret !== "string" || apiSecret.length === 0) {
+    return false;
+  }
+  if (typeof hmacHeader !== "string" || hmacHeader.trim().length === 0) {
+    return false;
+  }
+  if (rawBodyBuffer == null) {
+    return false;
+  }
+
+  let bodyBuf;
+  if (Buffer.isBuffer(rawBodyBuffer)) {
+    bodyBuf = rawBodyBuffer;
+  } else if (rawBodyBuffer instanceof Uint8Array) {
+    bodyBuf = Buffer.from(rawBodyBuffer);
+  } else if (typeof rawBodyBuffer === "string") {
+    bodyBuf = Buffer.from(rawBodyBuffer, "utf8");
+  } else {
+    return false;
+  }
+
+  const computedBase64 = crypto
+    .createHmac("sha256", apiSecret)
+    .update(bodyBuf)
+    .digest("base64");
+
+  return timingSafeStringEqual(computedBase64, hmacHeader.trim());
+}
+
+function normalizeQueryEntries(queryParams) {
+  const entries = new Map();
+
+  const addEntry = (rawKey, rawValue) => {
+    const key = String(rawKey);
+    const val = rawValue == null ? "" : String(rawValue);
+    if (!entries.has(key)) {
+      entries.set(key, []);
+    }
+    entries.get(key).push(val);
+  };
+
+  if (queryParams instanceof URLSearchParams) {
+    for (const [k, v] of queryParams.entries()) {
+      addEntry(k, v);
+    }
+  } else if (typeof queryParams === "string") {
+    const parsed = new URLSearchParams(queryParams.startsWith("?") ? queryParams.slice(1) : queryParams);
+    for (const [k, v] of parsed.entries()) {
+      addEntry(k, v);
+    }
+  } else if (queryParams && typeof queryParams === "object") {
+    for (const [k, v] of Object.entries(queryParams)) {
+      if (Array.isArray(v)) {
+        for (const item of v) {
+          addEntry(k, item);
+        }
+      } else if (v !== undefined) {
+        addEntry(k, v);
+      }
+    }
+  } else {
+    return null;
+  }
+
+  return entries;
+}
+
+export function verifyShopifyOAuthHmac(queryParams, apiSecret) {
+  if (typeof apiSecret !== "string" || apiSecret.length === 0) {
+    return false;
+  }
+
+  const entries = normalizeQueryEntries(queryParams);
+  if (!entries) {
+    return false;
+  }
+
+  const hmacValues = entries.get("hmac");
+  if (!hmacValues || hmacValues.length !== 1) {
+    return false;
+  }
+  const providedHmac = hmacValues[0].trim().toLowerCase();
+  if (!HEX64_RE.test(providedHmac)) {
+    return false;
+  }
+
+  const pairs = [];
+  for (const [key, values] of entries.entries()) {
+    if (key === "hmac" || key === "signature") {
+      continue;
+    }
+    if (key.endsWith("[]")) {
+      const cleanKey = key.slice(0, -2);
+      const formatted = `[${values.map((v) => JSON.stringify(v)).join(", ")}]`;
+      pairs.push([cleanKey, formatted]);
+    } else if (values.length > 1) {
+      const formatted = `[${values.map((v) => JSON.stringify(v)).join(", ")}]`;
+      pairs.push([key, formatted]);
+    } else {
+      pairs.push([key, values[0]]);
+    }
+  }
+
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const message = pairs.map(([k, v]) => `${k}=${v}`).join("&");
+
+  const computedHex = crypto
+    .createHmac("sha256", apiSecret)
+    .update(message, "utf8")
+    .digest("hex")
+    .toLowerCase();
+
+  return timingSafeStringEqual(computedHex, providedHmac);
+}
+
+function decodeBase64UrlJson(segment) {
+  if (typeof segment !== "string" || segment.length === 0 || !BASE64URL_RE.test(segment)) {
+    return null;
+  }
+  try {
+    const raw = Buffer.from(segment, "base64url").toString("utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function verifyAppBridgeSessionToken(jwtToken, options = {}) {
+  const { apiKey, apiSecret, clockToleranceSec = 0, nowSec } = options || {};
+
+  if (typeof jwtToken !== "string" || jwtToken.length === 0) {
+    return { valid: false, reason: "Missing session token", shopDomain: null, payload: null };
+  }
+  if (typeof apiKey !== "string" || apiKey.length === 0) {
+    return { valid: false, reason: "Missing Shopify API key configuration", shopDomain: null, payload: null };
+  }
+  if (typeof apiSecret !== "string" || apiSecret.length === 0) {
+    return { valid: false, reason: "Missing Shopify API secret configuration", shopDomain: null, payload: null };
+  }
+
+  const parts = jwtToken.split(".");
+  if (parts.length !== 3) {
+    return { valid: false, reason: "Malformed JWT structure", shopDomain: null, payload: null };
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+  if (!BASE64URL_RE.test(headerB64) || !BASE64URL_RE.test(payloadB64) || !BASE64URL_RE.test(signatureB64)) {
+    return { valid: false, reason: "Invalid JWT base64url encoding", shopDomain: null, payload: null };
+  }
+
+  const header = decodeBase64UrlJson(headerB64);
+  if (!header || header.alg !== "HS256") {
+    return { valid: false, reason: "Unsupported or invalid JWT algorithm", shopDomain: null, payload: null };
+  }
+
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const expectedSigB64 = crypto
+    .createHmac("sha256", apiSecret)
+    .update(signingInput, "utf8")
+    .digest("base64url");
+
+  if (!timingSafeStringEqual(expectedSigB64, signatureB64)) {
+    return { valid: false, reason: "Invalid JWT signature", shopDomain: null, payload: null };
+  }
+
+  const payload = decodeBase64UrlJson(payloadB64);
+  if (!payload) {
+    return { valid: false, reason: "Invalid JWT payload", shopDomain: null, payload: null };
+  }
+
+  if (payload.aud !== apiKey) {
+    return { valid: false, reason: "JWT audience does not match Shopify API key", shopDomain: null, payload: null };
+  }
+
+  const currentSec = typeof nowSec === "number" && Number.isFinite(nowSec)
+    ? nowSec
+    : Math.floor(Date.now() / 1000);
+  const tolerance = typeof clockToleranceSec === "number" && clockToleranceSec >= 0 ? clockToleranceSec : 0;
+
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
+    return { valid: false, reason: "JWT missing numeric exp claim", shopDomain: null, payload: null };
+  }
+  if (currentSec >= payload.exp + tolerance) {
+    return { valid: false, reason: "JWT has expired", shopDomain: null, payload: null };
+  }
+
+  if (payload.nbf !== undefined) {
+    if (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf)) {
+      return { valid: false, reason: "JWT has non-numeric nbf claim", shopDomain: null, payload: null };
+    }
+    if (currentSec < payload.nbf - tolerance) {
+      return { valid: false, reason: "JWT is not yet valid (nbf)", shopDomain: null, payload: null };
+    }
+  }
+
+  if (typeof payload.dest !== "string" || payload.dest.length === 0) {
+    return { valid: false, reason: "JWT missing dest claim", shopDomain: null, payload: null };
+  }
+
+  let destUrl;
+  try {
+    destUrl = new URL(payload.dest);
+  } catch {
+    return { valid: false, reason: "JWT dest is not a valid URL", shopDomain: null, payload: null };
+  }
+
+  if (destUrl.protocol !== "https:") {
+    return { valid: false, reason: "JWT dest must use https", shopDomain: null, payload: null };
+  }
+
+  const shopDomain = destUrl.hostname.toLowerCase();
+  if (!isValidShopDomain(shopDomain)) {
+    return { valid: false, reason: "JWT dest is not a valid myshopify.com domain", shopDomain: null, payload: null };
+  }
+
+  if (payload.iss !== undefined) {
+    if (typeof payload.iss !== "string") {
+      return { valid: false, reason: "JWT iss claim must be a string", shopDomain: null, payload: null };
+    }
+    let issUrl;
+    try {
+      issUrl = new URL(payload.iss);
+    } catch {
+      return { valid: false, reason: "JWT iss is not a valid URL", shopDomain: null, payload: null };
+    }
+    if (issUrl.protocol !== "https:" || issUrl.hostname.toLowerCase() !== shopDomain) {
+      return { valid: false, reason: "JWT iss host does not match dest shop", shopDomain: null, payload: null };
+    }
+  }
+
+  return {
+    valid: true,
+    reason: "ok",
+    shopDomain,
+    payload,
+    header,
+    sub: payload.sub ?? null,
+    aud: payload.aud,
+    dest: payload.dest,
+    iss: payload.iss ?? null,
+    exp: payload.exp,
+    nbf: payload.nbf ?? null
+  };
+}
+
+export function buildCspHeader(shopDomain) {
+  if (isValidShopDomain(shopDomain)) {
+    return `frame-ancestors https://${shopDomain.trim().toLowerCase()} https://admin.shopify.com;`;
+  }
+  return "frame-ancestors https://*.myshopify.com https://admin.shopify.com;";
+}
