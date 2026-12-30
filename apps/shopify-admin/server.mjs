@@ -584,7 +584,7 @@ export function createAppServer(options = {}) {
         client_secret: shopifyApiSecret,
         grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
         subject_token: rawSessionJwt,
-        subject_token_type: "urn:ietf:params:oauth:token-type:id-token",
+        subject_token_type: "urn:ietf:params:oauth:token-type:id_token",
         requested_token_type: "urn:shopify:params:oauth:token-type:offline-access-token"
       };
 
