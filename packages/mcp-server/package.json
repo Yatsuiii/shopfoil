@@ -20,7 +20,7 @@
     ".": "./index.mjs"
   },
   "bin": {
-    "shopfoil-mcp": "./bin/shopfoil-mcp.mjs"
+    "shopfoil-mcp": "bin/shopfoil-mcp.mjs"
   },
   "engines": {
     "node": ">=20.0.0"
