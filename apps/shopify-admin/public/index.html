@@ -571,6 +571,46 @@
     </div>
   </div>
 
+  <!-- Polaris Rollback Conflict Confirmation Modal -->
+  <div id="rollback-conflict-modal" class="p-modal hidden" role="dialog" aria-modal="true" aria-labelledby="rollback-conflict-title">
+    <div class="p-modal-backdrop" data-close-rollback-modal="true"></div>
+    <div class="p-modal-card">
+      <div class="p-modal-head">
+        <div>
+          <h3 id="rollback-conflict-title" class="p-section-title">Rollback conflict detected</h3>
+          <p id="rollback-conflict-sub" class="p-section-desc mono"></p>
+        </div>
+        <button type="button" id="btn-rollback-modal-close" class="p-icon-btn" aria-label="Close rollback conflict modal">
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+            <path d="M5.5 5.5l9 9M14.5 5.5l-9 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+      <div class="p-modal-body">
+        <div id="rollback-conflict-reason" class="p-banner p-banner-warning"></div>
+        <div class="p-subtable-wrap">
+          <table class="p-subtable">
+            <thead>
+              <tr>
+                <th>Entity</th>
+                <th>Field</th>
+                <th class="col-right">Expected after commit</th>
+                <th class="col-right">Current live value</th>
+              </tr>
+            </thead>
+            <tbody id="rollback-conflict-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="p-modal-footer">
+        <button type="button" id="btn-rollback-modal-cancel" class="p-btn p-btn-secondary">Cancel</button>
+        <div class="p-modal-footer-right">
+          <button type="button" id="btn-rollback-modal-force" class="p-btn p-btn-critical">Force rollback anyway</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script type="module" src="/app.js"></script>
 </body>
 </html>

@@ -13,6 +13,7 @@ export const PLANS = Object.freeze({
     highlights: Object.freeze([
       "Unlimited pre-write dry-run SKU/catalog/discount/content diffs",
       "Deterministic guardrail policy configuration",
+      "Scoped Store MCP API tokens (dry-run previews only)",
       "Zero live Shopify writes executed",
       "Connect Claude Code, Cursor, or Claude Desktop via shopfoil-mcp"
     ])
@@ -28,7 +29,7 @@ export const PLANS = Object.freeze({
     summary: "Guarded live commits, approvals & 1-click rollback",
     highlights: Object.freeze([
       "Everything in Free",
-      "Unlimited guarded live commits & Store MCP API tokens",
+      "Unlimited guarded live commits & approvals",
       "Human approval queue in Shopify Admin",
       "Independent GraphQL 2026-10 read-back verification",
       "1-click snapshot rollback & Ed25519 signed receipts"
@@ -319,6 +320,9 @@ export function verifyAppBridgeSessionToken(jwtToken, options = {}) {
   };
 }
 
+const ADMIN_STORE_PATH_RE = /^\/store\/([a-z0-9][a-z0-9-]*)\/?$/i;
+const SHOP_ADMIN_PATH_RE = /^\/admin\/?$/i;
+
 function decodeShopifyHostParam(hostParam) {
   if (typeof hostParam !== "string" || hostParam.trim().length === 0) {
     return null;
@@ -335,9 +339,21 @@ function decodeShopifyHostParam(hostParam) {
       return null;
     }
     const candidate = new URL(`https://${decoded.replace(/^https?:\/\//i, "")}`);
+    if (
+      candidate.username ||
+      candidate.password ||
+      candidate.port ||
+      candidate.search ||
+      candidate.hash
+    ) {
+      return null;
+    }
     const hostname = candidate.hostname.toLowerCase();
-    const isAdminHost = hostname === "admin.shopify.com" && candidate.pathname.startsWith("/store/");
-    const isShopAdminHost = isValidShopDomain(hostname) && candidate.pathname.startsWith("/admin");
+    const adminMatch = hostname === "admin.shopify.com" ? candidate.pathname.match(ADMIN_STORE_PATH_RE) : null;
+    const isAdminHost = Boolean(
+      adminMatch && isValidShopDomain(`${adminMatch[1].toLowerCase()}.myshopify.com`)
+    );
+    const isShopAdminHost = isValidShopDomain(hostname) && SHOP_ADMIN_PATH_RE.test(candidate.pathname);
     if (!isAdminHost && !isShopAdminHost) {
       return null;
     }
@@ -348,7 +364,7 @@ function decodeShopifyHostParam(hostParam) {
   }
 }
 
-function deriveShopDomainFromHostParam(hostParam) {
+export function deriveShopDomainFromHostParam(hostParam) {
   const decodedHostBase = decodeShopifyHostParam(hostParam);
   if (!decodedHostBase) {
     return null;
@@ -360,7 +376,7 @@ function deriveShopDomainFromHostParam(hostParam) {
       return hostname;
     }
     if (hostname === "admin.shopify.com") {
-      const match = parsed.pathname.match(/^\/store\/([a-z0-9][a-z0-9-]*)(?:\/|$)/i);
+      const match = parsed.pathname.match(ADMIN_STORE_PATH_RE);
       if (match) {
         const derived = `${match[1].toLowerCase()}.myshopify.com`;
         if (isValidShopDomain(derived)) {
@@ -415,7 +431,7 @@ function deriveAes256Key(keyMaterial) {
     }
     return crypto.createHash("sha256").update(keyMaterial).digest();
   }
-  if (typeof keyMaterial !== "string" || keyMaterial.length === 0) {
+  if (typeof keyMaterial !== "string" || keyMaterial.trim().length === 0) {
     throw new Error("Encryption key material is required");
   }
   return crypto.createHash("sha256").update(keyMaterial, "utf8").digest();
@@ -443,6 +459,9 @@ export function decryptSecretValue(value, keyMaterial, aad = "") {
   }
   const str = String(value);
   if (!str.startsWith(ENC_V1_PREFIX)) {
+    if (/^enc:/i.test(str)) {
+      throw new Error("Unsupported encrypted secret format prefix");
+    }
     return value;
   }
   const key = deriveAes256Key(keyMaterial);
@@ -468,13 +487,27 @@ export function decryptSecretValue(value, keyMaterial, aad = "") {
   return plaintext.toString("utf8");
 }
 
-export function buildPostAuthRedirectUrl({ shop, host, shopifyApiKey, demoMode = false }) {
+export function buildPostAuthRedirectUrl(shopOrOpts, hostArg, apiKeyArg, demoModeArg = false) {
+  let shop;
+  let host;
+  let shopifyApiKey;
+  let demoMode;
+  if (shopOrOpts && typeof shopOrOpts === "object") {
+    ({ shop, host, shopifyApiKey, demoMode = false } = shopOrOpts);
+  } else {
+    shop = shopOrOpts;
+    host = hostArg;
+    shopifyApiKey = apiKeyArg;
+    demoMode = Boolean(demoModeArg);
+  }
+
   const normalizedShop = String(shop || "").trim().toLowerCase();
   const apiKey = String(shopifyApiKey || "").trim();
 
   if (apiKey) {
     const decodedHostBase = decodeShopifyHostParam(host);
-    if (decodedHostBase) {
+    const derivedHostShop = deriveShopDomainFromHostParam(host);
+    if (decodedHostBase && derivedHostShop && derivedHostShop === normalizedShop) {
       return `${decodedHostBase}/apps/${encodeURIComponent(apiKey)}`;
     }
     if (!demoMode && isValidShopDomain(normalizedShop)) {

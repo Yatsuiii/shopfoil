@@ -24,7 +24,7 @@ function printHelp() {
     "  shopfoil-mcp --setup [claude-code|cursor|claude-desktop|all] [--demo] [--write]",
     "",
     "Options:",
-    "  --demo                    Run in-process with the Shopify 2026-01 mock simulator (18 SKUs).",
+    "  --demo                    Run in-process with the Shopify 2026-10 mock simulator (18 SKUs).",
     "  --shop <domain>           Override the default Shopify store domain.",
     "  --fault <mode>            Demo simulator fault mode (silent_price_drift, partial_user_error, throttle_once).",
     "  --persist <path>          Persist local demo store state to a JSON file.",

@@ -484,11 +484,24 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
     if (!discount) {
       return null;
     }
+    const hasLegacyOnlyCustomerSelection =
+      discount.context === undefined && discount.customerSelection !== undefined;
+    const context = hasLegacyOnlyCustomerSelection
+      ? undefined
+      : discount.context
+        ? deepClone(discount.context)
+        : {
+            __typename: "DiscountBuyerSelectionAll",
+            all: "ALL",
+          };
     const customerSelection = discount.customerSelection
       ? deepClone(discount.customerSelection)
+      : undefined;
+    const valueObj = discount.valueObj
+      ? deepClone(discount.valueObj)
       : {
-          __typename: "DiscountCustomerAll",
-          allCustomers: true,
+          __typename: "DiscountPercentage",
+          percentage: discount.percentage,
         };
     const items = discount.customerGets?.items
       ? deepClone(discount.customerGets.items)
@@ -501,6 +514,7 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
     return {
       id: discount.id,
       codeDiscount: {
+        __typename: discount.typename || "DiscountCodeBasic",
         title: discount.title,
         status: discount.status,
         startsAt: discount.startsAt,
@@ -513,11 +527,10 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
             },
           ],
         },
-        customerSelection,
+        ...(context !== undefined ? { context } : {}),
+        ...(customerSelection !== undefined ? { customerSelection } : {}),
         customerGets: {
-          value: {
-            percentage: discount.percentage,
-          },
+          value: valueObj,
           items,
         },
       },
@@ -881,14 +894,23 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
           extensions: buildCostExtension(10),
         });
       }
+      const startsAt = input.startsAt ?? new Date().toISOString();
+      const isFuture = Boolean(startsAt && Date.parse(startsAt) > Date.now());
+      const resolvedContext =
+        input.context !== undefined
+          ? input.context?.all === "ALL"
+            ? { __typename: "DiscountBuyerSelectionAll", all: "ALL" }
+            : deepClone(input.context)
+          : { __typename: "DiscountBuyerSelectionAll", all: "ALL" };
       const created = {
         id: `gid://shopify/DiscountCodeNode/${++nextSeq}`,
         code,
         title: input.title ?? code,
-        status: "ACTIVE",
+        status: isFuture ? "SCHEDULED" : "ACTIVE",
         percentage: Number(input.customerGets?.value?.percentage ?? 0),
-        startsAt: input.startsAt ?? new Date().toISOString(),
+        startsAt,
         endsAt: input.endsAt ?? null,
+        context: resolvedContext,
       };
       state.discounts.push(created);
       return makeJsonResponse(200, {
@@ -933,6 +955,12 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
       }
       if (input.endsAt !== undefined) {
         discount.endsAt = input.endsAt;
+      }
+      if (input.context !== undefined) {
+        discount.context =
+          input.context?.all === "ALL"
+            ? { __typename: "DiscountBuyerSelectionAll", all: "ALL" }
+            : deepClone(input.context);
       }
       if (input.customerGets?.value?.percentage !== undefined) {
         discount.percentage = Number(input.customerGets.value.percentage);
@@ -998,7 +1026,10 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
           extensions: buildCostExtension(10),
         });
       }
-      discount.status = "ACTIVE";
+      discount.status =
+        discount.startsAt && Date.parse(discount.startsAt) > Date.now()
+          ? "SCHEDULED"
+          : "ACTIVE";
       return makeJsonResponse(200, {
         data: {
           discountCodeActivate: {

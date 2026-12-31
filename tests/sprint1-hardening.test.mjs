@@ -452,8 +452,8 @@ describe("Sprint 1 Hardening: Security, Concurrency, Billing & Compliance Regres
       assert.ok(rollback402.pricingUrl);
       assert.equal(ctx.mockShopify.getWriteCount(), writesStart, "All 402 rejections must execute 0 GraphQL writes");
 
-      // Billing result is cached (1 GraphQL query served all 3 checks)
-      assert.equal(billingQueryCount, 1);
+      // Negative billing results are NOT cached so newly upgraded merchants are never locked out
+      assert.equal(billingQueryCount, 3);
 
       // (c) Merchant upgrades to Pro; invalid webhook HMAC is rejected (401) and does NOT clear cache
       subscriptionActive = true;
@@ -492,7 +492,7 @@ describe("Sprint 1 Hardening: Security, Concurrency, Billing & Compliance Regres
       assert.equal(billingRes.status, 200);
       const billing = await billingRes.json();
       assert.equal(billing.active, true);
-      assert.equal(billingQueryCount, 2);
+      assert.equal(billingQueryCount, 4);
 
       // Now commit succeeds with HTTP 200 and executes real GraphQL write
       const commit200Res = await fetch(
@@ -1158,8 +1158,9 @@ describe("Sprint 1 Hardening: Security, Concurrency, Billing & Compliance Regres
       });
       assert.equal(untrustedRes.status, 200);
       const untrustedBody = await untrustedRes.json();
-      assert.equal(untrustedBody.valid, true);
+      assert.equal(untrustedBody.valid, false);
       assert.equal(untrustedBody.trustedServerKey, false);
+      assert.equal(untrustedBody.signatureValidWithProvidedKey, true);
 
       // Tampering receipt.keyId MUST fail verifyReceipt
       const tamperedKeyId = structuredClone(commitA.receipt);

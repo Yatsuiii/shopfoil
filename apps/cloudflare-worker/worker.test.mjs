@@ -22,6 +22,7 @@ const SCHEMA_SQL = fs.readFileSync(path.join(__dirname, "schema.sql"), "utf8");
 const WORKER_ORIGIN = "https://shopfoil.agentreceipts.tech";
 const TEST_API_KEY = "shp_worker_client_key_12345";
 const TEST_API_SECRET = "shpss_worker_secret_abcdef0123456789";
+const TEST_ENCRYPTION_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /**
  * Create a realistic Cloudflare D1 binding backed by in-memory SQLite (node:sqlite)
@@ -31,6 +32,7 @@ function createMockD1Binding() {
   const db = new DatabaseSync(":memory:");
   db.exec(SCHEMA_SQL);
   let queryCount = 0;
+  const sqlLog = [];
 
   function makePrepared(sql, params = []) {
     return {
@@ -41,6 +43,7 @@ function createMockD1Binding() {
       },
       async first(colName) {
         queryCount += 1;
+        sqlLog.push(sql);
         const stmt = db.prepare(sql);
         const row = stmt.get(...params);
         if (!row) {
@@ -50,12 +53,14 @@ function createMockD1Binding() {
       },
       async all() {
         queryCount += 1;
+        sqlLog.push(sql);
         const stmt = db.prepare(sql);
         const rows = stmt.all(...params);
         return { results: rows, success: true, meta: { rows_read: rows.length } };
       },
       async run() {
         queryCount += 1;
+        sqlLog.push(sql);
         const stmt = db.prepare(sql);
         const info = stmt.run(...params);
         return {
@@ -91,6 +96,7 @@ function createMockD1Binding() {
     },
     async exec(sql) {
       queryCount += 1;
+      sqlLog.push(sql);
       db.exec(sql);
       return { count: 1, duration: 0 };
     },
@@ -99,6 +105,12 @@ function createMockD1Binding() {
     },
     resetQueryCount() {
       queryCount = 0;
+    },
+    getSqlLog() {
+      return [...sqlLog];
+    },
+    resetSqlLog() {
+      sqlLog.length = 0;
     },
     rawGet(sql, ...params) {
       return db.prepare(sql).get(...params);
@@ -361,6 +373,7 @@ describe("Cloudflare Workers + D1 Deployment Layer", () => {
       SHOPIFY_API_KEY: TEST_API_KEY,
       SHOPIFY_API_SECRET: TEST_API_SECRET,
       SHOPIFY_APP_URL: WORKER_ORIGIN,
+      SHOPFOIL_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
     };
 
     const liveWorker = createWorkerHandler({
@@ -455,7 +468,7 @@ describe("Cloudflare Workers + D1 Deployment Layer", () => {
       );
       assert.equal(replayRes.status, 403);
 
-      const d1Store = createD1Store(d1);
+      const d1Store = createD1Store(d1, { encryptionKey: TEST_ENCRYPTION_KEY });
       const savedOAuthShop = await d1Store.getShop(oauthShop);
       assert.equal(savedOAuthShop.accessToken, `shpat_oauth_${oauthShop}_auth_code_999`);
 
@@ -591,6 +604,7 @@ describe("Cloudflare Workers + D1 Deployment Layer", () => {
       SHOPIFY_API_KEY: TEST_API_KEY,
       SHOPIFY_API_SECRET: TEST_API_SECRET,
       SHOPIFY_APP_URL: WORKER_ORIGIN,
+      SHOPFOIL_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
     };
 
     try {
@@ -682,7 +696,7 @@ describe("Cloudflare Workers + D1 Deployment Layer", () => {
       );
       assert.equal(okUninstallRes.status, 200);
 
-      const d1Store = createD1Store(d1);
+      const d1Store = createD1Store(d1, { encryptionKey: TEST_ENCRYPTION_KEY });
       assert.equal((await d1Store.getShop(shop)).accessToken, null);
 
       // Reinstall via App Bridge JWT immediately runs managed token exchange and saves v1 token
@@ -960,6 +974,328 @@ describe("Cloudflare Workers + D1 Deployment Layer", () => {
       assert.match(rawReinstalledRow.data_json, /enc:v1:/);
       assert.equal(rawReinstalledRow.data_json.includes("shpua_reinstalled_"), false);
       assert.equal(rawReinstalledRow.data_json.includes("shpat_refresh_reinstalled_"), false);
+    } finally {
+      d1.close();
+    }
+  });
+
+  test("6. Round 2 D1 & Worker hardening: flush-before-unlock order, safe billing patches, strict claimPlanForCommit, corrupt-ciphertext webhooks, key upgrade, fail-closed 500, atomic OAuth consume", async () => {
+    const d1 = createMockD1Binding();
+    const encStore = createD1Store(d1, { encryptionKey: TEST_ENCRYPTION_KEY });
+
+    try {
+      // (a) releasePlanLock executes D1 plans/snapshots/receipts flush() BEFORE DELETE FROM execution_locks
+      const lockShop = "lock-order.myshopify.com";
+      await encStore.savePlan({
+        planId: "pln_order_1",
+        shopDomain: lockShop,
+        status: "PLANNED",
+        createdAt: new Date().toISOString(),
+      });
+      const orderSession = await encStore.hydrateShopCache(lockShop);
+      const claimedOrder = await orderSession.store.claimPlanForCommit(lockShop, "pln_order_1");
+      assert.equal(claimedOrder.claimed, true);
+
+      orderSession.store.savePlan({
+        planId: "pln_order_1",
+        shopDomain: lockShop,
+        status: "COMMITTED",
+        createdAt: new Date().toISOString(),
+      });
+      orderSession.store.saveSnapshot({
+        snapshotId: "snp_order_1",
+        shopDomain: lockShop,
+        status: "ACTIVE",
+        createdAt: new Date().toISOString(),
+      });
+      orderSession.store.saveReceipt({
+        receiptId: "rcp_order_1",
+        shopDomain: lockShop,
+        verified: true,
+        createdAt: new Date().toISOString(),
+      });
+
+      d1.resetSqlLog();
+      await orderSession.store.releasePlanLock(lockShop, "pln_order_1");
+      const sqlOrder = d1.getSqlLog();
+
+      const planIdx = sqlOrder.findIndex((s) => /INSERT INTO plans\b/i.test(s));
+      const snapIdx = sqlOrder.findIndex((s) => /INSERT INTO snapshots\b/i.test(s));
+      const recIdx = sqlOrder.findIndex((s) => /INSERT INTO receipts\b/i.test(s));
+      const delLockIdx = sqlOrder.findIndex((s) => /DELETE FROM execution_locks\b/i.test(s));
+
+      assert.ok(planIdx >= 0, "plans flush statement must run during releasePlanLock");
+      assert.ok(snapIdx >= 0, "snapshots flush statement must run during releasePlanLock");
+      assert.ok(recIdx >= 0, "receipts flush statement must run during releasePlanLock");
+      assert.ok(delLockIdx >= 0, "DELETE FROM execution_locks must run during releasePlanLock");
+      assert.ok(
+        planIdx < delLockIdx && snapIdx < delLockIdx && recIdx < delLockIdx,
+        `plans/snapshots/receipts flush must execute strictly BEFORE lock deletion (got indices plan=${planIdx}, snap=${snapIdx}, rec=${recIdx}, delLock=${delLockIdx})`,
+      );
+
+      // (b) updateShopBillingCache refuses to resurrect GDPR-redacted or uninstalled shops AND preserves concurrently rotated tokens
+      const redactShop = "billing-redact.myshopify.com";
+      await encStore.upsertShop({
+        shopDomain: redactShop,
+        accessToken: "shpua_redact_tok",
+        refreshToken: "shpat_redact_ref",
+      });
+      const redactSession = await encStore.hydrateShopCache(redactShop);
+      await encStore.deleteShopData(redactShop);
+      redactSession.store.updateShopBillingCache(redactShop, { active: true, checkedAt: Date.now() });
+      await redactSession.flush();
+      assert.equal(await encStore.getShop(redactShop), null, "Flushing billing patch must not resurrect redacted shop");
+      assert.equal(
+        await encStore.updateShopBillingCache(redactShop, { active: true, checkedAt: Date.now() }),
+        null,
+      );
+      assert.equal(await encStore.getShop(redactShop), null, "Direct updateShopBillingCache must not resurrect redacted shop");
+
+      const uninstShop = "billing-uninst.myshopify.com";
+      await encStore.upsertShop({
+        shopDomain: uninstShop,
+        accessToken: "shpua_uninst_tok",
+        refreshToken: "shpat_uninst_ref",
+      });
+      const uninstSession = await encStore.hydrateShopCache(uninstShop);
+      await encStore.clearShopAccessToken(uninstShop);
+      uninstSession.store.updateShopBillingCache(uninstShop, { active: true, checkedAt: Date.now() });
+      await uninstSession.flush();
+      const afterUninstFlush = await encStore.getShop(uninstShop);
+      assert.equal(afterUninstFlush.billingCache, null, "Flushing billing patch must not overwrite uninstalled shop");
+      assert.ok(afterUninstFlush.uninstalledAt, "uninstalledAt must remain set");
+      assert.equal(
+        await encStore.updateShopBillingCache(uninstShop, { active: true, checkedAt: Date.now() }),
+        null,
+      );
+      assert.equal((await encStore.getShop(uninstShop)).billingCache, null);
+
+      const rotateShop = "billing-rotate.myshopify.com";
+      await encStore.upsertShop({
+        shopDomain: rotateShop,
+        accessToken: "shpua_old_token",
+        refreshToken: "shpat_old_refresh",
+      });
+      const staleSession = await encStore.hydrateShopCache(rotateShop);
+      await encStore.upsertShop({
+        shopDomain: rotateShop,
+        accessToken: "shpua_rotated_fresh",
+        refreshToken: "shpat_rotated_refresh_fresh",
+      });
+      staleSession.store.updateShopBillingCache(rotateShop, {
+        active: true,
+        activeSubscriptions: [{ name: "Pro", status: "ACTIVE" }],
+        checkedAt: Date.now(),
+      });
+      await staleSession.flush();
+      const afterRotatePatch = await encStore.getShop(rotateShop);
+      assert.equal(afterRotatePatch.billingCache.active, true);
+      assert.equal(
+        afterRotatePatch.accessToken,
+        "shpua_rotated_fresh",
+        "Billing cache patch must preserve concurrently rotated accessToken",
+      );
+      assert.equal(
+        afterRotatePatch.refreshToken,
+        "shpat_rotated_refresh_fresh",
+        "Billing cache patch must preserve concurrently rotated refreshToken",
+      );
+
+      // (c) claimPlanForCommit rejects PARTIAL_FAILURE, STALE_PLAN_CONFLICT, and deleted (null) plans AND reloads fresh D1 policies
+      const claimShop = "claim-check.myshopify.com";
+      await encStore.setPolicy(claimShop, { maxPriceDropPct: 20 });
+      for (const pid of ["pln_partial", "pln_stale", "pln_deleted", "pln_policy_fresh"]) {
+        await encStore.savePlan({
+          planId: pid,
+          shopDomain: claimShop,
+          status: "PLANNED",
+          createdAt: new Date().toISOString(),
+        });
+      }
+      const claimSession = await encStore.hydrateShopCache(claimShop);
+      assert.equal(claimSession.store.getPolicy(claimShop).maxPriceDropPct, 20);
+
+      // Concurrent state changes directly in D1 after hydration
+      await encStore.savePlan({
+        planId: "pln_partial",
+        shopDomain: claimShop,
+        status: "PARTIAL_FAILURE",
+        createdAt: new Date().toISOString(),
+      });
+      await encStore.savePlan({
+        planId: "pln_stale",
+        shopDomain: claimShop,
+        status: "STALE_PLAN_CONFLICT",
+        createdAt: new Date().toISOString(),
+      });
+      d1.rawRun("DELETE FROM plans WHERE plan_id = ?", "pln_deleted");
+      await encStore.setPolicy(claimShop, { maxPriceDropPct: 7 });
+
+      const partialRes = await claimSession.store.claimPlanForCommit(claimShop, "pln_partial");
+      assert.equal(partialRes.claimed, false);
+      assert.equal(partialRes.status, "PARTIAL_FAILURE");
+
+      const staleRes = await claimSession.store.claimPlanForCommit(claimShop, "pln_stale");
+      assert.equal(staleRes.claimed, false);
+      assert.equal(staleRes.status, "STALE_PLAN_CONFLICT");
+
+      const deletedRes = await claimSession.store.claimPlanForCommit(claimShop, "pln_deleted");
+      assert.equal(deletedRes.claimed, false);
+      assert.equal(deletedRes.status, "NOT_FOUND");
+
+      const validClaim = await claimSession.store.claimPlanForCommit(claimShop, "pln_policy_fresh");
+      assert.equal(validClaim.claimed, true);
+      assert.equal(
+        claimSession.store.getPolicy(claimShop).maxPriceDropPct,
+        7,
+        "claimPlanForCommit must reload fresh D1 policy into session cache",
+      );
+      await claimSession.store.releasePlanLock(claimShop, "pln_policy_fresh");
+
+      // (d) POST /webhooks/shop/redact and POST /webhooks/app/uninstalled return 200 even with corrupted enc:v1: ciphertext
+      const corruptUninstShop = "corrupt-uninst.myshopify.com";
+      const corruptRedactShop = "corrupt-redact.myshopify.com";
+      for (const domain of [corruptUninstShop, corruptRedactShop]) {
+        d1.rawRun(
+          "INSERT INTO shops (shop_domain, data_json, updated_at) VALUES (?, ?, ?)",
+          domain,
+          JSON.stringify({
+            shopDomain: domain,
+            accessToken: "enc:v1:corrupted_iv.bad_tag.bad_ciphertext",
+            refreshToken: "enc:v1:broken.tag.payload",
+            scope: REQUIRED_SCOPES.join(","),
+          }),
+          new Date().toISOString(),
+        );
+      }
+
+      const liveWorker = createWorkerHandler();
+      const liveEnv = {
+        SHOPFOIL_DB: d1,
+        SHOPIFY_API_KEY: TEST_API_KEY,
+        SHOPIFY_API_SECRET: TEST_API_SECRET,
+        SHOPIFY_APP_URL: WORKER_ORIGIN,
+        SHOPFOIL_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
+      };
+
+      const corruptUninstBody = Buffer.from(JSON.stringify({ myshopify_domain: corruptUninstShop }), "utf8");
+      const corruptUninstRes = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/webhooks/app/uninstalled`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Shopify-Shop-Domain": corruptUninstShop,
+            "X-Shopify-Hmac-Sha256": signWebhookHmac(corruptUninstBody, TEST_API_SECRET),
+          },
+          body: corruptUninstBody,
+        }),
+        liveEnv,
+      );
+      assert.equal(corruptUninstRes.status, 200);
+      const clearedCorruptShop = await encStore.getShop(corruptUninstShop);
+      assert.equal(clearedCorruptShop.accessToken, null);
+      assert.ok(clearedCorruptShop.uninstalledAt);
+
+      const corruptRedactBody = Buffer.from(
+        JSON.stringify({ shop_domain: corruptRedactShop, shop_id: 909 }),
+        "utf8",
+      );
+      const corruptRedactRes = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/webhooks/shop/redact`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Shopify-Shop-Domain": corruptRedactShop,
+            "X-Shopify-Hmac-Sha256": signWebhookHmac(corruptRedactBody, TEST_API_SECRET),
+          },
+          body: corruptRedactBody,
+        }),
+        liveEnv,
+      );
+      assert.equal(corruptRedactRes.status, 200);
+      assert.equal(await encStore.getShop(corruptRedactShop), null);
+
+      // (e) getOrCreateSigningKeys auto-encrypts legacy plaintext privateKeyPem to enc:v1: in D1
+      const upgradeDb = createMockD1Binding();
+      try {
+        const legacyKeys = generateSigningKeyPair();
+        upgradeDb.rawRun(
+          "INSERT INTO kv_meta (key, value_json, updated_at) VALUES (?, ?, ?)",
+          "signing_keys",
+          JSON.stringify(legacyKeys),
+          new Date().toISOString(),
+        );
+        const upgradeStore = createD1Store(upgradeDb, { encryptionKey: TEST_ENCRYPTION_KEY });
+        const loaded1 = await upgradeStore.getOrCreateSigningKeys(generateSigningKeyPair);
+        assert.equal(loaded1.keyId, legacyKeys.keyId);
+        assert.equal(loaded1.privateKeyPem, legacyKeys.privateKeyPem);
+
+        const rawUpgraded = upgradeDb.rawGet("SELECT value_json FROM kv_meta WHERE key = 'signing_keys'");
+        assert.match(rawUpgraded.value_json, /enc:v1:/);
+        assert.equal(
+          rawUpgraded.value_json.includes("BEGIN PRIVATE KEY"),
+          false,
+          "Legacy plaintext privateKeyPem must be auto-encrypted to enc:v1: in D1",
+        );
+
+        const loaded2 = await upgradeStore.getOrCreateSigningKeys(generateSigningKeyPair);
+        assert.equal(loaded2.keyId, legacyKeys.keyId);
+        assert.equal(loaded2.privateKeyPem, legacyKeys.privateKeyPem);
+      } finally {
+        upgradeDb.close();
+      }
+
+      // (f) Live-mode Worker fails closed (500) without SHOPFOIL_ENCRYPTION_KEY and hides raw internal errors on 500
+      const noKeyEnv = {
+        SHOPFOIL_DB: d1,
+        SHOPIFY_API_KEY: TEST_API_KEY,
+        SHOPIFY_API_SECRET: TEST_API_SECRET,
+        SHOPIFY_APP_URL: WORKER_ORIGIN,
+      };
+      const noKeyRes = await liveWorker.fetch(new Request(`${WORKER_ORIGIN}/api/overview`), noKeyEnv);
+      assert.equal(noKeyRes.status, 500);
+      const noKeyBody = await noKeyRes.json();
+      assert.equal(noKeyBody.ok, false);
+      assert.match(noKeyBody.error, /SHOPFOIL_ENCRYPTION_KEY/);
+
+      const brokenDb = {
+        prepare() {
+          throw new Error("SENSITIVE_INTERNAL_D1_DETAIL_DO_NOT_LEAK");
+        },
+      };
+      const leakyRes = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/api/overview`, {
+          headers: { Authorization: `Bearer ${makeAppBridgeJwt("leak-test.myshopify.com")}` },
+        }),
+        { ...liveEnv, SHOPFOIL_DB: brokenDb },
+      );
+      assert.equal(leakyRes.status, 500);
+      const leakyText = await leakyRes.text();
+      const leakyJson = JSON.parse(leakyText);
+      assert.equal(leakyJson.ok, false);
+      assert.equal(leakyJson.error, "Internal server error");
+      assert.equal(leakyText.includes("SENSITIVE_INTERNAL_D1_DETAIL_DO_NOT_LEAK"), false);
+
+      // (g) consumeOAuthState is atomic single-use
+      await encStore.putOAuthState("atomic_nonce_42", { shop: "atomic-shop.myshopify.com" });
+      const [c1, c2] = await Promise.all([
+        encStore.consumeOAuthState("atomic_nonce_42"),
+        encStore.consumeOAuthState("atomic_nonce_42"),
+      ]);
+      const nonNullConsumed = [c1, c2].filter(Boolean);
+      assert.equal(nonNullConsumed.length, 1, "Exactly one caller may consume a single-use OAuth state nonce");
+      assert.equal(nonNullConsumed[0].shop, "atomic-shop.myshopify.com");
+      assert.equal(await encStore.consumeOAuthState("atomic_nonce_42"), null);
+
+      // (h) Public compliance pages (/privacy, /support, /terms) enforce nosniff and strict CSP
+      for (const pubPath of ["/privacy", "/support", "/terms"]) {
+        const pubRes = await liveWorker.fetch(new Request(`${WORKER_ORIGIN}${pubPath}`), liveEnv);
+        assert.equal(pubRes.status, 200);
+        assert.equal(pubRes.headers.get("x-content-type-options"), "nosniff");
+        const pubCsp = pubRes.headers.get("content-security-policy") || "";
+        assert.match(pubCsp, /frame-ancestors 'none'/);
+        assert.match(pubCsp, /default-src 'none'/);
+      }
     } finally {
       d1.close();
     }

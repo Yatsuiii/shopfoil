@@ -13,10 +13,21 @@ const CREATE_EXECUTION_LOCKS_SQL =
   "owner_id TEXT NOT NULL, " +
   "expires_at INTEGER NOT NULL" +
   ")";
-const TERMINAL_PLAN_STATUSES = new Set(["COMMITTED", "COMMITTED_WITH_DRIFT", "DENIED", "REJECTED"]);
+const TERMINAL_PLAN_STATUSES = new Set([
+  "COMMITTED",
+  "COMMITTED_WITH_DRIFT",
+  "DENIED",
+  "REJECTED",
+  "PARTIAL_FAILURE",
+  "STALE_PLAN_CONFLICT",
+]);
+const initializedExecutionLockDbs = new WeakSet();
 
 function encryptSecretField(value, encryptionKey, aad) {
   if (!encryptionKey || typeof value !== "string" || value.length === 0) {
+    return value;
+  }
+  if (value.startsWith("enc:v1:")) {
     return value;
   }
   return encryptSecretValue(value, encryptionKey, aad);
@@ -202,10 +213,23 @@ function prepareDeleteShopStatements(db, domain) {
     db.prepare("DELETE FROM snapshots WHERE shop_domain = ?").bind(domain),
     db.prepare("DELETE FROM receipts WHERE shop_domain = ?").bind(domain),
     db.prepare("DELETE FROM api_tokens WHERE shop_domain = ?").bind(domain),
+    db.prepare("DELETE FROM execution_locks WHERE lock_key LIKE ?").bind(`plan_commit:${domain}:%`),
+    db.prepare("DELETE FROM execution_locks WHERE lock_key LIKE ?").bind(`snapshot_rollback:${domain}:%`),
+    db.prepare("DELETE FROM execution_locks WHERE lock_key = ?").bind(`token_refresh:${domain}`),
     db.prepare("DELETE FROM kv_meta WHERE key = ?").bind(`demo_seeded:${domain}`),
     db.prepare("DELETE FROM kv_meta WHERE key = ?").bind(`demo_catalog:${domain}`),
     db.prepare("DELETE FROM kv_meta WHERE key = ?").bind(`demo_fault_mode:${domain}`),
   ];
+}
+
+function isBillingOnlyShopPatch(shopRecord) {
+  if (!shopRecord || typeof shopRecord !== "object") {
+    return false;
+  }
+  const keys = Object.keys(shopRecord).filter(
+    (k) => k !== "shopDomain" && k !== "domain" && k !== "updatedAt",
+  );
+  return keys.length === 1 && keys[0] === "billingCache";
 }
 
 /**
@@ -221,14 +245,53 @@ export function createD1Store(d1Binding, options = {}) {
   }
 
   const encryptionKey = typeof options?.encryptionKey === "string" ? options.encryptionKey.trim() : "";
-  let executionLocksTableReady = false;
 
   async function ensureExecutionLocksTable() {
-    if (executionLocksTableReady) {
+    if (initializedExecutionLockDbs.has(d1Binding)) {
       return;
     }
     await d1Binding.prepare(CREATE_EXECUTION_LOCKS_SQL).run();
-    executionLocksTableReady = true;
+    initializedExecutionLockDbs.add(d1Binding);
+  }
+
+  async function acquireLock(lockKey, ttlMs = EXECUTION_LOCK_TTL_MS) {
+    if (typeof lockKey !== "string" || !lockKey.trim()) {
+      throw new TypeError("acquireLock requires a non-empty lockKey");
+    }
+    const key = lockKey.trim();
+    const ownerId = `lock_${randomBytes(12).toString("hex")}`;
+    const nowMs = Date.now();
+    const effectiveTtl = Math.max(1000, Number(ttlMs) || EXECUTION_LOCK_TTL_MS);
+    const expiresAt = nowMs + effectiveTtl;
+
+    await ensureExecutionLocksTable();
+    await d1Binding
+      .prepare("DELETE FROM execution_locks WHERE lock_key = ? AND expires_at <= ?")
+      .bind(key, nowMs)
+      .run();
+
+    const insertRes = await d1Binding
+      .prepare("INSERT OR IGNORE INTO execution_locks (lock_key, owner_id, expires_at) VALUES (?, ?, ?)")
+      .bind(key, ownerId, expiresAt)
+      .run();
+
+    if (Number(insertRes?.meta?.changes ?? 0) !== 1) {
+      return { acquired: false, lockKey: key, ownerId: null, expiresAt: null };
+    }
+    return { acquired: true, lockKey: key, ownerId, expiresAt };
+  }
+
+  async function releaseLock(lockKey, ownerId) {
+    if (typeof lockKey !== "string" || !lockKey.trim() || typeof ownerId !== "string" || !ownerId.trim()) {
+      return { released: false };
+    }
+    const key = lockKey.trim();
+    await ensureExecutionLocksTable();
+    const delRes = await d1Binding
+      .prepare("DELETE FROM execution_locks WHERE lock_key = ? AND owner_id = ?")
+      .bind(key, ownerId)
+      .run();
+    return { released: Number(delRes?.meta?.changes ?? 0) > 0, lockKey: key };
   }
 
   async function getMeta(key) {
@@ -264,14 +327,43 @@ export function createD1Store(d1Binding, options = {}) {
     await d1Binding.prepare("DELETE FROM kv_meta WHERE key = ?").bind(key).run();
   }
 
-  async function getShop(shopDomain) {
+  async function getShop(shopDomain, opts = {}) {
     const domain = normalizeDomain(shopDomain);
+    const skipSecretDecrypt = Boolean(opts?.skipSecretDecrypt);
     const row = await d1Binding
       .prepare("SELECT data_json FROM shops WHERE shop_domain = ?")
       .bind(domain)
       .first();
     const parsed = parseJsonRow(row);
-    return parsed ? decryptShopRecord(domain, parsed, encryptionKey) : null;
+    if (!parsed) {
+      return null;
+    }
+    return skipSecretDecrypt ? clone(parsed) : decryptShopRecord(domain, parsed, encryptionKey);
+  }
+
+  async function updateShopBillingCache(shopDomain, billingCache) {
+    const domain = normalizeDomain(shopDomain);
+    const row = await d1Binding
+      .prepare("SELECT data_json FROM shops WHERE shop_domain = ?")
+      .bind(domain)
+      .first();
+    const freshRaw = parseJsonRow(row);
+    if (!freshRaw || freshRaw.uninstalledAt) {
+      return null;
+    }
+    const now = new Date().toISOString();
+    const nextRaw = {
+      ...freshRaw,
+      shopDomain: domain,
+      billingCache: billingCache === undefined ? null : clone(billingCache),
+      updatedAt: now,
+    };
+    await prepareShopUpsert(d1Binding, domain, nextRaw, encryptionKey).run();
+    try {
+      return decryptShopRecord(domain, nextRaw, encryptionKey);
+    } catch {
+      return clone(nextRaw);
+    }
   }
 
   async function upsertShop(shopRecord) {
@@ -279,7 +371,21 @@ export function createD1Store(d1Binding, options = {}) {
       throw new TypeError("upsertShop requires a shopRecord object");
     }
     const domain = normalizeDomain(shopRecord.shopDomain ?? shopRecord.domain);
-    const existing = (await getShop(domain)) ?? {};
+    if (isBillingOnlyShopPatch(shopRecord)) {
+      return updateShopBillingCache(domain, shopRecord.billingCache);
+    }
+    const hasFreshAccessToken =
+      typeof shopRecord.accessToken === "string" && shopRecord.accessToken.trim().length > 0;
+    let existing = {};
+    try {
+      existing = (await getShop(domain)) ?? {};
+    } catch (err) {
+      if (hasFreshAccessToken) {
+        existing = { shopDomain: domain };
+      } else {
+        throw err;
+      }
+    }
     const now = new Date().toISOString();
     const next = {
       ...existing,
@@ -288,7 +394,7 @@ export function createD1Store(d1Binding, options = {}) {
       createdAt: existing.createdAt ?? shopRecord.createdAt ?? now,
       updatedAt: now,
     };
-    if (typeof shopRecord.accessToken === "string" && shopRecord.accessToken.trim().length > 0) {
+    if (hasFreshAccessToken) {
       next.uninstalledAt = null;
     }
     await prepareShopUpsert(d1Binding, domain, next, encryptionKey).run();
@@ -298,7 +404,7 @@ export function createD1Store(d1Binding, options = {}) {
   async function clearShopAccessToken(shopDomain) {
     const domain = normalizeDomain(shopDomain);
     const now = new Date().toISOString();
-    const existing = await getShop(domain);
+    const existing = await getShop(domain, { skipSecretDecrypt: true });
 
     const statements = [];
     let revokedTokens = 0;
@@ -594,6 +700,7 @@ export function createD1Store(d1Binding, options = {}) {
 
   async function deleteShopData(shopDomain) {
     const domain = normalizeDomain(shopDomain);
+    await ensureExecutionLocksTable();
     await runBatch(d1Binding, prepareDeleteShopStatements(d1Binding, domain));
     return { deleted: true, shopDomain: domain };
   }
@@ -607,11 +714,23 @@ export function createD1Store(d1Binding, options = {}) {
       typeof existing.keyId === "string"
     ) {
       const decrypted = clone(existing);
-      decrypted.privateKeyPem = decryptSecretField(
-        decrypted.privateKeyPem,
-        encryptionKey,
-        `signing_keys:${decrypted.keyId}`,
-      );
+      if (encryptionKey && !existing.privateKeyPem.startsWith("enc:v1:")) {
+        const upgraded = {
+          ...existing,
+          privateKeyPem: encryptSecretField(
+            existing.privateKeyPem,
+            encryptionKey,
+            `signing_keys:${existing.keyId}`,
+          ),
+        };
+        await setMeta(SIGNING_KEYS_META_KEY, upgraded);
+      } else {
+        decrypted.privateKeyPem = decryptSecretField(
+          decrypted.privateKeyPem,
+          encryptionKey,
+          `signing_keys:${decrypted.keyId}`,
+        );
+      }
       return decrypted;
     }
 
@@ -649,11 +768,23 @@ export function createD1Store(d1Binding, options = {}) {
       typeof stored.keyId === "string"
     ) {
       const decrypted = clone(stored);
-      decrypted.privateKeyPem = decryptSecretField(
-        decrypted.privateKeyPem,
-        encryptionKey,
-        `signing_keys:${decrypted.keyId}`,
-      );
+      if (encryptionKey && !stored.privateKeyPem.startsWith("enc:v1:")) {
+        const upgraded = {
+          ...stored,
+          privateKeyPem: encryptSecretField(
+            stored.privateKeyPem,
+            encryptionKey,
+            `signing_keys:${stored.keyId}`,
+          ),
+        };
+        await setMeta(SIGNING_KEYS_META_KEY, upgraded);
+      } else {
+        decrypted.privateKeyPem = decryptSecretField(
+          decrypted.privateKeyPem,
+          encryptionKey,
+          `signing_keys:${decrypted.keyId}`,
+        );
+      }
       return decrypted;
     }
     return clone(payload);
@@ -662,6 +793,16 @@ export function createD1Store(d1Binding, options = {}) {
   async function putOAuthState(state, meta = {}, ttlMs = DEFAULT_OAUTH_STATE_TTL_MS) {
     if (typeof state !== "string" || !state.trim()) {
       throw new TypeError("putOAuthState requires a non-empty state string");
+    }
+    try {
+      await d1Binding
+        .prepare(
+          "DELETE FROM kv_meta WHERE key LIKE ? AND CAST(json_extract(value_json, '$.expiresAt') AS INTEGER) <= ?",
+        )
+        .bind(`${OAUTH_STATE_PREFIX}%`, Date.now())
+        .run();
+    } catch {
+      // Best-effort pruning; never block OAuth state creation
     }
     const createdAt = typeof meta?.createdAt === "number" ? meta.createdAt : Date.now();
     const expiresAt = createdAt + Math.max(1000, Number(ttlMs) || DEFAULT_OAUTH_STATE_TTL_MS);
@@ -680,11 +821,27 @@ export function createD1Store(d1Binding, options = {}) {
       return null;
     }
     const key = `${OAUTH_STATE_PREFIX}${state.trim()}`;
-    const stored = await getMeta(key);
+    let stored = null;
+    try {
+      const row = await d1Binding
+        .prepare("DELETE FROM kv_meta WHERE key = ? RETURNING value_json")
+        .bind(key)
+        .first();
+      stored = parseJsonRow(row, "value_json");
+    } catch (err) {
+      const msg = String(err?.message || "").toLowerCase();
+      if (msg.includes("returning") || msg.includes("syntax")) {
+        stored = await getMeta(key);
+        if (stored) {
+          await deleteMeta(key);
+        }
+      } else {
+        throw err;
+      }
+    }
     if (!stored) {
       return null;
     }
-    await deleteMeta(key);
     if (typeof stored.expiresAt !== "number" || Date.now() > stored.expiresAt) {
       return null;
     }
@@ -697,8 +854,10 @@ export function createD1Store(d1Binding, options = {}) {
    * Call flush() before returning the Response to persist all dirty writes.
    *
    * @param {string | null} shopDomain
+   * @param {{ skipSecretDecrypt?: boolean }} [opts]
    */
-  async function hydrateShopCache(shopDomain) {
+  async function hydrateShopCache(shopDomain, opts = {}) {
+    const skipSecretDecrypt = Boolean(opts?.skipSecretDecrypt);
     const state = {
       shops: {},
       policies: {},
@@ -732,7 +891,9 @@ export function createD1Store(d1Binding, options = {}) {
       if (shopRows[0]) {
         const parsed = parseJsonRow(shopRows[0]);
         if (parsed) {
-          state.shops[normalizedShop] = decryptShopRecord(normalizedShop, parsed, encryptionKey);
+          state.shops[normalizedShop] = skipSecretDecrypt
+            ? clone(parsed)
+            : decryptShopRecord(normalizedShop, parsed, encryptionKey);
         }
       }
 
@@ -772,6 +933,7 @@ export function createD1Store(d1Binding, options = {}) {
     }
 
     const dirtyShops = new Set();
+    const dirtyShopPatches = new Map();
     const dirtyPolicies = new Set();
     const dirtyPlans = new Set();
     const dirtySnapshots = new Set();
@@ -786,24 +948,82 @@ export function createD1Store(d1Binding, options = {}) {
         return state.shops[key] ? clone(state.shops[key]) : null;
       },
 
+      updateShopBillingCache(domainInput, billingCache) {
+        const domain = normalizeDomain(domainInput);
+        if (deletedShops.has(domain)) {
+          return null;
+        }
+        const now = new Date().toISOString();
+        const nextBillingCache = billingCache === undefined ? null : clone(billingCache);
+        const existing = state.shops[domain];
+        if (existing && !existing.uninstalledAt) {
+          state.shops[domain] = {
+            ...existing,
+            billingCache: nextBillingCache,
+            updatedAt: now,
+          };
+        }
+        const prevPatch = dirtyShopPatches.get(domain);
+        if (prevPatch) {
+          prevPatch.fields.billingCache = nextBillingCache;
+          prevPatch.fields.updatedAt = now;
+        } else {
+          dirtyShopPatches.set(domain, {
+            mode: "billing_only",
+            fields: {
+              billingCache: nextBillingCache,
+              updatedAt: now,
+            },
+          });
+        }
+        dirtyShops.add(domain);
+        return state.shops[domain] ? clone(state.shops[domain]) : null;
+      },
+
       upsertShop(shopRecord) {
         if (!shopRecord || typeof shopRecord !== "object") {
           throw new TypeError("upsertShop requires a shopRecord object");
         }
         const domain = normalizeDomain(shopRecord.shopDomain ?? shopRecord.domain);
+        if (isBillingOnlyShopPatch(shopRecord)) {
+          return syncStore.updateShopBillingCache(domain, shopRecord.billingCache);
+        }
         const now = new Date().toISOString();
+        const clonedInput = clone(shopRecord);
+        const patchFields = {};
+        for (const [k, v] of Object.entries(clonedInput)) {
+          if (k === "domain") {
+            continue;
+          }
+          patchFields[k] = v;
+        }
+        patchFields.shopDomain = domain;
+        patchFields.updatedAt = now;
+        const hasFreshAccessToken =
+          typeof clonedInput.accessToken === "string" && clonedInput.accessToken.trim().length > 0;
+        if (hasFreshAccessToken) {
+          patchFields.uninstalledAt = null;
+        }
+
         const existing = state.shops[domain] ?? {};
         const next = {
           ...existing,
-          ...clone(shopRecord),
+          ...patchFields,
           shopDomain: domain,
-          createdAt: existing.createdAt ?? shopRecord.createdAt ?? now,
+          createdAt: existing.createdAt ?? clonedInput.createdAt ?? now,
           updatedAt: now,
         };
-        if (typeof shopRecord.accessToken === "string" && shopRecord.accessToken.trim().length > 0) {
-          next.uninstalledAt = null;
-        }
+        deletedShops.delete(domain);
         state.shops[domain] = next;
+
+        const prevPatch = dirtyShopPatches.get(domain);
+        dirtyShopPatches.set(domain, {
+          mode: "patch",
+          fields: {
+            ...(prevPatch?.fields ?? {}),
+            ...patchFields,
+          },
+        });
         dirtyShops.add(domain);
         return clone(next);
       },
@@ -825,8 +1045,8 @@ export function createD1Store(d1Binding, options = {}) {
         if (!existing) {
           return { cleared: false, shopDomain: domain, revokedTokens };
         }
-        state.shops[domain] = {
-          ...existing,
+        const clearFields = {
+          shopDomain: domain,
           accessToken: null,
           refreshToken: null,
           expiresAt: null,
@@ -835,6 +1055,14 @@ export function createD1Store(d1Binding, options = {}) {
           uninstalledAt: now,
           updatedAt: now,
         };
+        state.shops[domain] = {
+          ...existing,
+          ...clearFields,
+        };
+        dirtyShopPatches.set(domain, {
+          mode: "clear_tokens",
+          fields: clearFields,
+        });
         dirtyShops.add(domain);
         return { cleared: true, shopDomain: domain, uninstalledAt: now, revokedTokens };
       },
@@ -1060,6 +1288,7 @@ export function createD1Store(d1Binding, options = {}) {
         delete state.shops[domain];
         delete state.policies[domain];
         dirtyShops.delete(domain);
+        dirtyShopPatches.delete(domain);
         dirtyPolicies.delete(domain);
 
         for (const [id, item] of Object.entries(state.plans)) {
@@ -1102,7 +1331,7 @@ export function createD1Store(d1Binding, options = {}) {
 
         await ensureExecutionLocksTable();
         await d1Binding
-          .prepare("DELETE FROM execution_locks WHERE lock_key = ? AND expires_at < ?")
+          .prepare("DELETE FROM execution_locks WHERE lock_key = ? AND expires_at <= ?")
           .bind(lockKey, nowMs)
           .run();
 
@@ -1115,15 +1344,27 @@ export function createD1Store(d1Binding, options = {}) {
           return { claimed: false, reason: "Plan commit is already in progress" };
         }
 
-        const freshRow = await d1Binding
-          .prepare("SELECT data_json FROM plans WHERE plan_id = ?")
-          .bind(planId)
-          .first();
-        const freshPlan = parseJsonRow(freshRow);
+        const readQueries = [
+          d1Binding.prepare("SELECT data_json FROM plans WHERE plan_id = ?").bind(planId),
+          d1Binding.prepare("SELECT data_json FROM policies WHERE shop_domain = ?").bind(domain),
+        ];
+        let readResults;
+        if (typeof d1Binding.batch === "function") {
+          readResults = await d1Binding.batch(readQueries);
+        } else {
+          readResults = await Promise.all(readQueries.map((q) => q.all()));
+        }
+        const freshPlanRows = extractRows(readResults[0]);
+        const freshPlanFromDb = freshPlanRows[0] ? parseJsonRow(freshPlanRows[0]) : null;
+        const freshPlan =
+          freshPlanFromDb ?? (dirtyPlans.has(planId) ? (state.plans[planId] ?? null) : null);
+        const freshPolicyRows = extractRows(readResults[1]);
+        const freshPolicy = freshPolicyRows[0] ? parseJsonRow(freshPolicyRows[0]) : null;
+
         if (
-          freshPlan &&
-          (String(freshPlan.shopDomain || "").toLowerCase() !== domain ||
-            TERMINAL_PLAN_STATUSES.has(freshPlan.status))
+          !freshPlan ||
+          String(freshPlan.shopDomain || "").toLowerCase() !== domain ||
+          TERMINAL_PLAN_STATUSES.has(freshPlan.status)
         ) {
           await d1Binding
             .prepare("DELETE FROM execution_locks WHERE lock_key = ? AND owner_id = ?")
@@ -1131,13 +1372,22 @@ export function createD1Store(d1Binding, options = {}) {
             .run();
           return {
             claimed: false,
-            status: freshPlan.status,
-            reason: `Plan is already in terminal status ${freshPlan.status}`,
+            status: !freshPlan ? "NOT_FOUND" : freshPlan.status,
+            reason: !freshPlan
+              ? "Plan not found in D1"
+              : String(freshPlan.shopDomain || "").toLowerCase() !== domain
+                ? "Plan does not belong to shop"
+                : `Plan is already in terminal status ${freshPlan.status}`,
           };
         }
 
-        if (freshPlan && String(freshPlan.shopDomain || "").toLowerCase() === domain) {
-          state.plans[planId] = freshPlan;
+        state.plans[planId] = freshPlan;
+        if (!dirtyPolicies.has(domain)) {
+          if (freshPolicy) {
+            state.policies[domain] = freshPolicy;
+          } else {
+            delete state.policies[domain];
+          }
         }
 
         return { claimed: true, lockKey, ownerId: lockOwnerId, expiresAt };
@@ -1149,6 +1399,15 @@ export function createD1Store(d1Binding, options = {}) {
           return { released: false };
         }
         const lockKey = `plan_commit:${domain}:${planId}`;
+        try {
+          await flush();
+        } catch (err) {
+          console.error(
+            `[shopfoil-d1] flush failed before releasing plan lock ${lockKey}; keeping lock until TTL:`,
+            err,
+          );
+          throw err;
+        }
         await ensureExecutionLocksTable();
         await d1Binding
           .prepare("DELETE FROM execution_locks WHERE lock_key = ? AND owner_id = ?")
@@ -1168,7 +1427,7 @@ export function createD1Store(d1Binding, options = {}) {
 
         await ensureExecutionLocksTable();
         await d1Binding
-          .prepare("DELETE FROM execution_locks WHERE lock_key = ? AND expires_at < ?")
+          .prepare("DELETE FROM execution_locks WHERE lock_key = ? AND expires_at <= ?")
           .bind(lockKey, nowMs)
           .run();
 
@@ -1185,12 +1444,15 @@ export function createD1Store(d1Binding, options = {}) {
           .prepare("SELECT data_json FROM snapshots WHERE snapshot_id = ?")
           .bind(snapshotId)
           .first();
-        const freshSnapshot = parseJsonRow(freshRow);
+        const freshSnapshotFromDb = parseJsonRow(freshRow);
+        const freshSnapshot =
+          freshSnapshotFromDb ??
+          (dirtySnapshots.has(snapshotId) ? (state.snapshots[snapshotId] ?? null) : null);
         if (
-          freshSnapshot &&
-          (String(freshSnapshot.shopDomain || "").toLowerCase() !== domain ||
-            freshSnapshot.status === "ROLLED_BACK" ||
-            Boolean(freshSnapshot.rolledBackAt))
+          !freshSnapshot ||
+          String(freshSnapshot.shopDomain || "").toLowerCase() !== domain ||
+          freshSnapshot.status === "ROLLED_BACK" ||
+          Boolean(freshSnapshot.rolledBackAt)
         ) {
           await d1Binding
             .prepare("DELETE FROM execution_locks WHERE lock_key = ? AND owner_id = ?")
@@ -1198,14 +1460,16 @@ export function createD1Store(d1Binding, options = {}) {
             .run();
           return {
             claimed: false,
-            status: freshSnapshot.status || "ROLLED_BACK",
-            reason: "Snapshot has already been rolled back",
+            status: !freshSnapshot ? "NOT_FOUND" : freshSnapshot.status || "ROLLED_BACK",
+            reason: !freshSnapshot
+              ? "Snapshot not found in D1"
+              : String(freshSnapshot.shopDomain || "").toLowerCase() !== domain
+                ? "Snapshot does not belong to shop"
+                : "Snapshot has already been rolled back",
           };
         }
 
-        if (freshSnapshot && String(freshSnapshot.shopDomain || "").toLowerCase() === domain) {
-          state.snapshots[snapshotId] = freshSnapshot;
-        }
+        state.snapshots[snapshotId] = freshSnapshot;
 
         return { claimed: true, lockKey, ownerId: lockOwnerId, expiresAt };
       },
@@ -1216,6 +1480,15 @@ export function createD1Store(d1Binding, options = {}) {
           return { released: false };
         }
         const lockKey = `snapshot_rollback:${domain}:${snapshotId}`;
+        try {
+          await flush();
+        } catch (err) {
+          console.error(
+            `[shopfoil-d1] flush failed before releasing snapshot lock ${lockKey}; keeping lock until TTL:`,
+            err,
+          );
+          throw err;
+        }
         await ensureExecutionLocksTable();
         await d1Binding
           .prepare("DELETE FROM execution_locks WHERE lock_key = ? AND owner_id = ?")
@@ -1266,11 +1539,65 @@ export function createD1Store(d1Binding, options = {}) {
       const statements = [];
       const flushedDeletedShops = Array.from(deletedShops);
 
+      if (deletedShops.size > 0) {
+        await ensureExecutionLocksTable();
+      }
       for (const domain of deletedShops) {
         statements.push(...prepareDeleteShopStatements(d1Binding, domain));
       }
 
       for (const domain of dirtyShops) {
+        if (deletedShops.has(domain)) {
+          continue;
+        }
+        const patch = dirtyShopPatches.get(domain);
+        const freshRow = await d1Binding
+          .prepare("SELECT data_json FROM shops WHERE shop_domain = ?")
+          .bind(domain)
+          .first();
+        const freshRaw = parseJsonRow(freshRow);
+
+        if (patch && patch.mode === "billing_only") {
+          if (!freshRaw || freshRaw.uninstalledAt) {
+            continue;
+          }
+          const merged = {
+            ...freshRaw,
+            shopDomain: domain,
+            billingCache: clone(patch.fields.billingCache),
+            updatedAt: patch.fields.updatedAt || new Date().toISOString(),
+          };
+          statements.push(prepareShopUpsert(d1Binding, domain, merged, encryptionKey));
+          continue;
+        }
+
+        if (patch && patch.mode === "clear_tokens") {
+          if (!freshRaw) {
+            continue;
+          }
+          const merged = {
+            ...freshRaw,
+            ...clone(patch.fields),
+            shopDomain: domain,
+          };
+          statements.push(prepareShopUpsert(d1Binding, domain, merged, encryptionKey));
+          continue;
+        }
+
+        if (patch && patch.mode === "patch") {
+          const now = patch.fields.updatedAt || new Date().toISOString();
+          const base = freshRaw ?? {};
+          const merged = {
+            ...base,
+            ...clone(patch.fields),
+            shopDomain: domain,
+            createdAt: base.createdAt ?? patch.fields.createdAt ?? now,
+            updatedAt: now,
+          };
+          statements.push(prepareShopUpsert(d1Binding, domain, merged, encryptionKey));
+          continue;
+        }
+
         const record = state.shops[domain];
         if (record) {
           statements.push(prepareShopUpsert(d1Binding, domain, record, encryptionKey));
@@ -1312,10 +1639,13 @@ export function createD1Store(d1Binding, options = {}) {
         }
       }
 
-      await runBatch(d1Binding, statements);
+      if (statements.length > 0) {
+        await runBatch(d1Binding, statements);
+      }
 
       deletedShops.clear();
       dirtyShops.clear();
+      dirtyShopPatches.clear();
       dirtyPolicies.clear();
       dirtyPlans.clear();
       dirtySnapshots.clear();
@@ -1325,10 +1655,19 @@ export function createD1Store(d1Binding, options = {}) {
       return { flushedStatements: statements.length, deletedShops: flushedDeletedShops };
     }
 
+    function syncShopCache(shopRecord) {
+      if (!shopRecord || typeof shopRecord !== "object") {
+        return;
+      }
+      const domain = normalizeDomain(shopRecord.shopDomain ?? shopRecord.domain);
+      state.shops[domain] = clone(shopRecord);
+    }
+
     return {
       store: syncStore,
       hydratedShopDomain: normalizedShop,
       hasDirtyWrites,
+      syncShopCache,
       wasShopDeleted(domainInput) {
         if (!domainInput) return false;
         return deletedShops.has(normalizeDomain(domainInput));
@@ -1340,6 +1679,7 @@ export function createD1Store(d1Binding, options = {}) {
   return {
     getShop,
     upsertShop,
+    updateShopBillingCache,
     clearShopAccessToken,
     getPolicy,
     setPolicy,
@@ -1363,6 +1703,8 @@ export function createD1Store(d1Binding, options = {}) {
     getOrCreateSigningKeys,
     putOAuthState,
     consumeOAuthState,
+    acquireLock,
+    releaseLock,
     hydrateShopCache,
   };
 }

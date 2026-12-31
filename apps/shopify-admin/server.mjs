@@ -22,6 +22,7 @@ import {
   PLANS,
   buildCspHeader,
   buildPostAuthRedirectUrl,
+  deriveShopDomainFromHostParam,
   isValidShopDomain,
   verifyAppBridgeSessionToken,
   verifyShopifyOAuthHmac,
@@ -40,10 +41,11 @@ const __dirname =
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_BODY_BYTES = 1024 * 1024;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const MAX_OAUTH_STATES = 5000;
 const BILLING_CACHE_TTL_MS = 300_000;
 const TOKEN_REFRESH_WINDOW_MS = 5 * 60 * 1000;
 const ADMIN_SESSION_REQUIRED_ERROR =
-  "Admin session required: MCP API tokens cannot modify guardrails, tokens, or reject approvals";
+  "Admin session required: MCP API tokens cannot access billing, manage tokens, modify guardrails, or reject approvals";
 const SUBSCRIPTION_REQUIRED_ERROR =
   "Active Shopify App Pricing subscription required for live writes and rollbacks. Read-only dry-run previews remain free.";
 const APP_UI_PATHS = new Set(["/", "/index.html", "/snapshots", "/policy", "/connect"]);
@@ -52,7 +54,10 @@ const SESSION_RETRY_HEADERS = Object.freeze({
 });
 const PUBLIC_PAGE_HEADERS = Object.freeze({
   "Content-Type": "text/html; charset=utf-8",
-  "Cache-Control": "public, max-age=300"
+  "Cache-Control": "public, max-age=300",
+  "X-Content-Type-Options": "nosniff",
+  "Content-Security-Policy":
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none';"
 });
 const VALID_FAULT_MODES = new Set([null, "silent_price_drift", "partial_user_error", "throttle_once"]);
 const ACTIVE_SUBSCRIPTIONS_QUERY = `
@@ -65,10 +70,97 @@ const ACTIVE_SUBSCRIPTIONS_QUERY = `
         test
         currentPeriodEnd
         trialDays
+        lineItems {
+          plan {
+            pricingDetails {
+              __typename
+              ... on AppRecurringPricing {
+                price {
+                  amount
+                  currencyCode
+                }
+              }
+            }
+          }
+        }
       }
     }
   }
 `;
+
+export function isPaidActiveSubscription(sub, nowMs = Date.now()) {
+  if (!sub || sub.status !== "ACTIVE") {
+    return false;
+  }
+  if (
+    sub.currentPeriodEnd !== null &&
+    sub.currentPeriodEnd !== undefined &&
+    String(sub.currentPeriodEnd).trim() !== ""
+  ) {
+    const periodEndMs = Date.parse(sub.currentPeriodEnd);
+    if (!Number.isFinite(periodEndMs) || periodEndMs <= nowMs) {
+      return false;
+    }
+  }
+  if (Array.isArray(sub.lineItems) && sub.lineItems.length > 0) {
+    const hasPaidRecurring = sub.lineItems.some((item) => {
+      const pricing = item?.plan?.pricingDetails;
+      if (!pricing) {
+        return false;
+      }
+      if (pricing.__typename && pricing.__typename !== "AppRecurringPricing") {
+        return false;
+      }
+      const amount = Number(pricing?.price?.amount);
+      return Number.isFinite(amount) && amount > 0;
+    });
+    if (!hasPaidRecurring) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function timingSafeEqualStrings(expected, provided) {
+  if (typeof expected !== "string" || typeof provided !== "string") {
+    return false;
+  }
+  const expectedBuf = Buffer.from(expected, "utf8");
+  const providedBuf = Buffer.from(provided, "utf8");
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+function normalizeSpkiPem(pem) {
+  if (typeof pem !== "string" || pem.trim().length === 0) {
+    return null;
+  }
+  try {
+    return crypto
+      .createPublicKey(pem.trim())
+      .export({ type: "spki", format: "pem" })
+      .toString()
+      .trim();
+  } catch {
+    return null;
+  }
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function decodeRouteParam(rawValue, paramName = "id") {
+  try {
+    return decodeURIComponent(rawValue);
+  } catch {
+    const err = new Error(`Invalid URL-encoded path parameter: ${paramName}`);
+    err.statusCode = 400;
+    throw err;
+  }
+}
 
 function escapeHtmlAttr(value) {
   return String(value)
@@ -108,7 +200,11 @@ function parseCookies(cookieHeader) {
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
     if (key) {
-      result[key] = decodeURIComponent(val);
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
     }
   }
   return result;
@@ -158,13 +254,20 @@ function parseJsonBuffer(rawBuf) {
   if (text.length === 0) {
     return {};
   }
+  let parsed;
   try {
-    return JSON.parse(text);
+    parsed = JSON.parse(text);
   } catch {
     const err = new Error("Invalid JSON request body");
     err.statusCode = 400;
     throw err;
   }
+  if (!isPlainObject(parsed)) {
+    const err = new Error("Request body must be a JSON object");
+    err.statusCode = 400;
+    throw err;
+  }
+  return parsed;
 }
 
 function toArray(collection) {
@@ -304,15 +407,45 @@ function makePriceUpdateItem(variant, newPriceCents) {
   };
 }
 
+function assertObjectItems(items, fieldLabel) {
+  for (let i = 0; i < items.length; i += 1) {
+    if (!isPlainObject(items[i])) {
+      const err = new Error(`Field '${fieldLabel}[${i}]' must be a JSON object`);
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+  return items;
+}
+
 function normalizePreviewInputs(operation, rawInputs) {
   if (Array.isArray(rawInputs)) {
-    return rawInputs;
+    const items = assertObjectItems(rawInputs, "inputs");
+    if (items.length === 0) {
+      const err = new Error("Field 'inputs' must contain at least one change item");
+      err.statusCode = 400;
+      throw err;
+    }
+    return items;
   }
-  if (!rawInputs || typeof rawInputs !== "object") {
-    return [];
+  if (!isPlainObject(rawInputs)) {
+    const err = new Error("Field 'inputs' must be a non-empty array or JSON object");
+    err.statusCode = 400;
+    throw err;
   }
 
-  if (Array.isArray(rawInputs.updates)) {
+  if (rawInputs.updates !== undefined) {
+    if (!Array.isArray(rawInputs.updates)) {
+      const err = new Error("Field 'inputs.updates' must be an array of objects");
+      err.statusCode = 400;
+      throw err;
+    }
+    assertObjectItems(rawInputs.updates, "inputs.updates");
+    if (rawInputs.updates.length === 0) {
+      const err = new Error("Field 'inputs.updates' must contain at least one item");
+      err.statusCode = 400;
+      throw err;
+    }
     return rawInputs.updates.map((item) => ({
       ...item,
       variantId: item.variantId ?? item.variant_id ?? item.id,
@@ -320,14 +453,36 @@ function normalizePreviewInputs(operation, rawInputs) {
     }));
   }
 
-  if (Array.isArray(rawInputs.patches)) {
+  if (rawInputs.patches !== undefined) {
+    if (!Array.isArray(rawInputs.patches)) {
+      const err = new Error("Field 'inputs.patches' must be an array of objects");
+      err.statusCode = 400;
+      throw err;
+    }
+    assertObjectItems(rawInputs.patches, "inputs.patches");
+    if (rawInputs.patches.length === 0) {
+      const err = new Error("Field 'inputs.patches' must contain at least one item");
+      err.statusCode = 400;
+      throw err;
+    }
     return rawInputs.patches.map((item) => ({
       ...item,
       productId: item.productId ?? item.product_id ?? item.entityId ?? item.entity_id
     }));
   }
 
-  if (Array.isArray(rawInputs.discounts)) {
+  if (rawInputs.discounts !== undefined) {
+    if (!Array.isArray(rawInputs.discounts)) {
+      const err = new Error("Field 'inputs.discounts' must be an array of objects");
+      err.statusCode = 400;
+      throw err;
+    }
+    assertObjectItems(rawInputs.discounts, "inputs.discounts");
+    if (rawInputs.discounts.length === 0) {
+      const err = new Error("Field 'inputs.discounts' must contain at least one item");
+      err.statusCode = 400;
+      throw err;
+    }
     return rawInputs.discounts;
   }
   if (operation === "discount_plan" && (rawInputs.code || rawInputs.discountId || rawInputs.discount_id)) {
@@ -339,9 +494,23 @@ function normalizePreviewInputs(operation, rawInputs) {
     ];
   }
 
-  if (Array.isArray(rawInputs.pages) || Array.isArray(rawInputs.redirects)) {
+  if (rawInputs.pages !== undefined || rawInputs.redirects !== undefined) {
+    if (rawInputs.pages !== undefined && !Array.isArray(rawInputs.pages)) {
+      const err = new Error("Field 'inputs.pages' must be an array of objects");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (rawInputs.redirects !== undefined && !Array.isArray(rawInputs.redirects)) {
+      const err = new Error("Field 'inputs.redirects' must be an array of objects");
+      err.statusCode = 400;
+      throw err;
+    }
+    const pages = rawInputs.pages ? assertObjectItems(rawInputs.pages, "inputs.pages") : [];
+    const redirects = rawInputs.redirects
+      ? assertObjectItems(rawInputs.redirects, "inputs.redirects")
+      : [];
     const items = [];
-    for (const p of rawInputs.pages || []) {
+    for (const p of pages) {
       items.push({
         entityType: "page",
         id: p.id ?? p.pageId ?? p.page_id,
@@ -351,7 +520,7 @@ function normalizePreviewInputs(operation, rawInputs) {
           : {})
       });
     }
-    for (const r of rawInputs.redirects || []) {
+    for (const r of redirects) {
       items.push({
         entityType: "redirect",
         ...(r.id ?? r.redirectId ? { id: r.id ?? r.redirectId } : {}),
@@ -360,10 +529,17 @@ function normalizePreviewInputs(operation, rawInputs) {
         ...(r.delete !== undefined ? { delete: r.delete } : {})
       });
     }
+    if (items.length === 0) {
+      const err = new Error("Field 'inputs' must contain at least one page or redirect item");
+      err.statusCode = 400;
+      throw err;
+    }
     return items;
   }
 
-  return [];
+  const err = new Error("Field 'inputs' must contain at least one change item");
+  err.statusCode = 400;
+  throw err;
 }
 
 export async function seedDemoWorkbench({ engine, mockShopify, shopDomain = "demo-store.myshopify.com" }) {
@@ -445,7 +621,7 @@ function sanitizeTokenRecord(record) {
   if (!record || typeof record !== "object") {
     return null;
   }
-  const id = record.id ?? record.tokenId ?? record.tokenHash ?? record.prefix;
+  const id = record.id ?? record.tokenId ?? record.prefix;
   return {
     id,
     prefix: record.prefix ?? String(id || "").slice(0, 12),
@@ -460,11 +636,20 @@ function resolveErrorStatus(err) {
   if (typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 600) {
     return err.statusCode;
   }
+  if (err instanceof TypeError || err instanceof RangeError || err instanceof URIError) {
+    return 400;
+  }
   const msg = String(err?.message || "").toLowerCase();
   if (msg.includes("not found")) {
     return 404;
   }
-  if (msg.includes("invalid") || msg.includes("required") || msg.includes("missing")) {
+  if (
+    msg.includes("invalid") ||
+    msg.includes("required") ||
+    msg.includes("missing") ||
+    msg.includes("unsupported") ||
+    msg.includes("must be")
+  ) {
     return 400;
   }
   return 500;
@@ -590,14 +775,33 @@ export function createAppServer(options = {}) {
   }
 
   function isTokenExpiringSoon(shopRecord, windowMs = TOKEN_REFRESH_WINDOW_MS) {
-    if (!shopRecord?.expiresAt) {
+    if (
+      shopRecord?.expiresAt === null ||
+      shopRecord?.expiresAt === undefined ||
+      String(shopRecord.expiresAt).trim() === ""
+    ) {
       return false;
     }
     const expiresAtMs = Date.parse(shopRecord.expiresAt);
     if (!Number.isFinite(expiresAtMs)) {
-      return false;
+      return true;
     }
     return expiresAtMs - Date.now() <= windowMs;
+  }
+
+  function isRefreshTokenExpired(shopRecord) {
+    if (
+      shopRecord?.refreshTokenExpiresAt === null ||
+      shopRecord?.refreshTokenExpiresAt === undefined ||
+      String(shopRecord.refreshTokenExpiresAt).trim() === ""
+    ) {
+      return false;
+    }
+    const refreshExpiresAtMs = Date.parse(shopRecord.refreshTokenExpiresAt);
+    if (!Number.isFinite(refreshExpiresAtMs)) {
+      return true;
+    }
+    return refreshExpiresAtMs <= Date.now();
   }
 
   async function refreshShopAccessToken(shopDomain, shopRecord) {
@@ -631,30 +835,67 @@ export function createAppServer(options = {}) {
       };
 
       let tokenData;
-      if (tokenRefreshImpl) {
-        tokenData = await tokenRefreshImpl({
-          shopDomain: normalizedShop,
-          endpoint,
-          refreshToken: shopRecord.refreshToken,
-          body
-        });
-      } else if (tokenExchangeImpl) {
-        tokenData = await tokenExchangeImpl({
-          shopDomain: normalizedShop,
-          endpoint,
-          refreshToken: shopRecord.refreshToken,
-          body
-        });
+      if (tokenRefreshImpl || tokenExchangeImpl) {
+        try {
+          tokenData = tokenRefreshImpl
+            ? await tokenRefreshImpl({
+                shopDomain: normalizedShop,
+                endpoint,
+                refreshToken: shopRecord.refreshToken,
+                body
+              })
+            : await tokenExchangeImpl({
+                shopDomain: normalizedShop,
+                endpoint,
+                refreshToken: shopRecord.refreshToken,
+                body
+              });
+        } catch (err) {
+          const upstreamStatus = Number(err?.statusCode ?? err?.status);
+          if (upstreamStatus === 400 || upstreamStatus === 401) {
+            const reauthErr = new Error(
+              "Shopify offline token refresh was rejected; open ShopFoil in Shopify Admin to re-authorize"
+            );
+            reauthErr.statusCode = 401;
+            reauthErr.code = "TOKEN_REAUTH_REQUIRED";
+            throw reauthErr;
+          }
+          if (typeof err?.statusCode !== "number") {
+            const netErr = new Error(
+              `Shopify offline token refresh error: ${err?.message || "request failed"}`
+            );
+            netErr.statusCode = 502;
+            throw netErr;
+          }
+          throw err;
+        }
       } else {
-        const tokenRes = await fetch(endpoint, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json"
-          },
-          body: JSON.stringify(body)
-        });
+        let tokenRes;
+        try {
+          tokenRes = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json"
+            },
+            body: JSON.stringify(body)
+          });
+        } catch (fetchErr) {
+          const err = new Error(
+            `Shopify offline token refresh network error: ${fetchErr?.message || "fetch failed"}`
+          );
+          err.statusCode = 502;
+          throw err;
+        }
         if (!tokenRes.ok) {
+          if (tokenRes.status === 400 || tokenRes.status === 401) {
+            const err = new Error(
+              `Shopify offline token refresh was rejected (${tokenRes.status}); open ShopFoil in Shopify Admin to re-authorize`
+            );
+            err.statusCode = 401;
+            err.code = "TOKEN_REAUTH_REQUIRED";
+            throw err;
+          }
           const err = new Error(`Shopify offline token refresh failed with status ${tokenRes.status}`);
           err.statusCode = 502;
           throw err;
@@ -714,29 +955,64 @@ export function createAppServer(options = {}) {
       return shopRecord;
     }
     if (isTokenExpiringSoon(shopRecord)) {
-      if (shopRecord.refreshToken) {
-        shopRecord = await refreshShopAccessToken(shopDomain, shopRecord);
+      const refreshExpired = isRefreshTokenExpired(shopRecord);
+      if (shopRecord.refreshToken && !refreshExpired) {
+        try {
+          shopRecord = await refreshShopAccessToken(shopDomain, shopRecord);
+        } catch (refreshErr) {
+          if (sessionToken) {
+            shopRecord = await exchangeSessionToken(shopDomain, sessionToken);
+          } else {
+            throw refreshErr;
+          }
+        }
       } else if (sessionToken) {
         shopRecord = await exchangeSessionToken(shopDomain, sessionToken);
+      } else if (shopRecord.refreshToken && refreshExpired) {
+        const err = new Error(
+          "Shopify offline refresh token has expired; open ShopFoil in Shopify Admin to re-authorize"
+        );
+        err.statusCode = 401;
+        err.code = "TOKEN_REAUTH_REQUIRED";
+        throw err;
       }
     }
     return shopRecord;
   }
 
-  async function resolveLiveBillingStatus(shopDomain, { forceRefresh = false } = {}) {
+  async function persistBillingCache(shopDomain, billingCache) {
+    if (typeof store.updateShopBillingCache === "function") {
+      await Promise.resolve(store.updateShopBillingCache(shopDomain, billingCache));
+    } else if (typeof store.upsertShop === "function") {
+      await Promise.resolve(
+        store.upsertShop({
+          shopDomain,
+          billingCache
+        })
+      );
+    }
+  }
+
+  async function resolveLiveBillingStatusInternal(
+    shopDomain,
+    { forceRefresh = false, sessionToken = null } = {}
+  ) {
     if (demoMode) {
       return {
-        ok: true,
-        mode: "demo",
-        managedPricing: true,
-        active: true,
-        activeSubscriptions: [{ name: "Pro (Demo)", status: "ACTIVE", test: true }],
-        pricingUrl: null,
-        plans: PLANS
+        fromCache: false,
+        billing: {
+          ok: true,
+          mode: "demo",
+          managedPricing: true,
+          active: true,
+          activeSubscriptions: [{ name: "Pro (Demo)", status: "ACTIVE", test: true }],
+          pricingUrl: null,
+          plans: PLANS
+        }
       };
     }
 
-    const shopRecord = await ensureFreshShopAccessToken(shopDomain);
+    const shopRecord = await ensureFreshShopAccessToken(shopDomain, sessionToken);
     if (!shopRecord || !shopRecord.accessToken) {
       const err = new Error(`Shop ${shopDomain} is not installed or missing access token`);
       err.statusCode = 403;
@@ -746,24 +1022,34 @@ export function createAppServer(options = {}) {
     const storeHandle = shopDomain.replace(/\.myshopify\.com$/i, "");
     const pricingUrl = `https://admin.shopify.com/store/${encodeURIComponent(storeHandle)}/charges/${encodeURIComponent(shopifyAppHandle)}/pricing_plans`;
 
+    const nowMs = Date.now();
+    const cached = shopRecord.billingCache;
     if (
       !forceRefresh &&
-      shopRecord.billingCache &&
-      typeof shopRecord.billingCache === "object" &&
-      typeof shopRecord.billingCache.checkedAt === "number" &&
-      Date.now() - shopRecord.billingCache.checkedAt < BILLING_CACHE_TTL_MS
+      cached &&
+      typeof cached === "object" &&
+      cached.active === true &&
+      typeof cached.checkedAt === "number" &&
+      nowMs - cached.checkedAt < BILLING_CACHE_TTL_MS
     ) {
-      return {
-        ok: true,
-        mode: "live",
-        managedPricing: true,
-        active: Boolean(shopRecord.billingCache.active),
-        activeSubscriptions: Array.isArray(shopRecord.billingCache.activeSubscriptions)
-          ? shopRecord.billingCache.activeSubscriptions
-          : [],
-        pricingUrl,
-        plans: PLANS
-      };
+      const cachedSubs = Array.isArray(cached.activeSubscriptions) ? cached.activeSubscriptions : [];
+      const cachedStillPaidActive =
+        cachedSubs.length === 0 ||
+        cachedSubs.some((sub) => isPaidActiveSubscription(sub, nowMs));
+      if (cachedStillPaidActive) {
+        return {
+          fromCache: true,
+          billing: {
+            ok: true,
+            mode: "live",
+            managedPricing: true,
+            active: true,
+            activeSubscriptions: cachedSubs,
+            pricingUrl,
+            plans: PLANS
+          }
+        };
+      }
     }
 
     const billingClient = createGraphQLClient({
@@ -787,37 +1073,54 @@ export function createAppServer(options = {}) {
     )
       ? gqlResult.data.currentAppInstallation.activeSubscriptions
       : [];
-    const active = activeSubscriptions.some((s) => s?.status === "ACTIVE");
+    const checkedAt = Date.now();
+    const active = activeSubscriptions.some((sub) => isPaidActiveSubscription(sub, checkedAt));
 
-    if (typeof store.upsertShop === "function") {
-      await Promise.resolve(
-        store.upsertShop({
-          shopDomain,
-          billingCache: {
-            active,
-            activeSubscriptions,
-            checkedAt: Date.now()
-          }
-        })
-      );
-    }
-
-    return {
-      ok: true,
-      mode: "live",
-      managedPricing: true,
+    await persistBillingCache(shopDomain, {
       active,
       activeSubscriptions,
-      pricingUrl,
-      plans: PLANS
+      checkedAt
+    });
+
+    return {
+      fromCache: false,
+      billing: {
+        ok: true,
+        mode: "live",
+        managedPricing: true,
+        active,
+        activeSubscriptions,
+        pricingUrl,
+        plans: PLANS
+      }
     };
   }
 
-  async function requireActiveSubscription(shopDomain, res) {
+  async function resolveLiveBillingStatus(
+    shopDomain,
+    { forceRefresh = false, sessionToken = null } = {}
+  ) {
+    const { billing } = await resolveLiveBillingStatusInternal(shopDomain, {
+      forceRefresh,
+      sessionToken
+    });
+    return billing;
+  }
+
+  async function requireActiveSubscription(shopDomain, res, sessionToken = null) {
     if (demoMode || bypassBillingForTests) {
       return true;
     }
-    const billing = await resolveLiveBillingStatus(shopDomain);
+    let { billing, fromCache } = await resolveLiveBillingStatusInternal(shopDomain, {
+      forceRefresh: false,
+      sessionToken
+    });
+    if (!billing.active && fromCache) {
+      billing = await resolveLiveBillingStatus(shopDomain, {
+        forceRefresh: true,
+        sessionToken
+      });
+    }
     if (!billing.active) {
       sendJson(res, 402, {
         ok: false,
@@ -888,22 +1191,59 @@ export function createAppServer(options = {}) {
 
       let tokenData;
       if (tokenExchangeImpl) {
-        tokenData = await tokenExchangeImpl({
-          shopDomain: normalizedShop,
-          endpoint,
-          subjectToken: rawSessionJwt,
-          body
-        });
+        try {
+          tokenData = await tokenExchangeImpl({
+            shopDomain: normalizedShop,
+            endpoint,
+            subjectToken: rawSessionJwt,
+            body
+          });
+        } catch (err) {
+          const upstreamStatus = Number(err?.statusCode ?? err?.status);
+          if (upstreamStatus === 400 || upstreamStatus === 401) {
+            const retryErr = new Error(
+              err?.message || `Shopify managed token exchange rejected session token (${upstreamStatus})`
+            );
+            retryErr.statusCode = 401;
+            retryErr.retrySession = true;
+            throw retryErr;
+          }
+          if (typeof err?.statusCode !== "number") {
+            const netErr = new Error(
+              `Shopify managed token exchange error: ${err?.message || "request failed"}`
+            );
+            netErr.statusCode = 502;
+            throw netErr;
+          }
+          throw err;
+        }
       } else {
-        const tokenRes = await fetch(endpoint, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json"
-          },
-          body: JSON.stringify(body)
-        });
+        let tokenRes;
+        try {
+          tokenRes = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json"
+            },
+            body: JSON.stringify(body)
+          });
+        } catch (fetchErr) {
+          const err = new Error(
+            `Shopify managed token exchange network error: ${fetchErr?.message || "fetch failed"}`
+          );
+          err.statusCode = 502;
+          throw err;
+        }
         if (!tokenRes.ok) {
+          if (tokenRes.status === 400 || tokenRes.status === 401) {
+            const err = new Error(
+              `Shopify managed token exchange rejected session token (${tokenRes.status})`
+            );
+            err.statusCode = 401;
+            err.retrySession = true;
+            throw err;
+          }
           const err = new Error(`Shopify managed token exchange failed with status ${tokenRes.status}`);
           err.statusCode = 502;
           throw err;
@@ -959,7 +1299,7 @@ export function createAppServer(options = {}) {
     }
   }
 
-  function renderIndexHtml(shopParam) {
+  function renderIndexHtml(shopParam, hostParam = "") {
     const templatePath = path.join(PUBLIC_DIR, "index.html");
     let html = fs.readFileSync(templatePath, "utf8");
 
@@ -967,9 +1307,13 @@ export function createAppServer(options = {}) {
       ? `<meta name="shopify-api-key" content="${escapeHtmlAttr(shopifyApiKey)}" />\n  <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>\n  <script src="https://cdn.shopify.com/shopifycloud/polaris.js"></script>`
       : "";
 
+    const resolvedShopDomain = isValidShopDomain(shopParam)
+      ? shopParam.trim().toLowerCase()
+      : deriveShopDomainFromHostParam(hostParam) || (demoMode ? demoShop : "");
+
     const bootData = {
       demoMode,
-      shopDomain: isValidShopDomain(shopParam) ? shopParam.toLowerCase() : demoShop,
+      shopDomain: resolvedShopDomain,
       apiKeyPresent: Boolean(shopifyApiKey),
       apiVersion: SHOPIFY_API_VERSION,
       scopes: REQUIRED_SCOPES,
@@ -1064,15 +1408,20 @@ export function createAppServer(options = {}) {
     }
 
     const payload = parseJsonBuffer(rawBody);
-    const shopDomain =
-      typeof payload?.shop_domain === "string" && payload.shop_domain.trim().length > 0
-        ? payload.shop_domain.trim().toLowerCase()
-        : typeof payload?.myshopify_domain === "string" && payload.myshopify_domain.trim().length > 0
-          ? payload.myshopify_domain.trim().toLowerCase()
-          : typeof req.headers["x-shopify-shop-domain"] === "string" &&
-              req.headers["x-shopify-shop-domain"].trim().length > 0
-            ? req.headers["x-shopify-shop-domain"].trim().toLowerCase()
-            : null;
+    const rawHeaderShop = Array.isArray(req.headers["x-shopify-shop-domain"])
+      ? String(req.headers["x-shopify-shop-domain"][0] || "")
+      : typeof req.headers["x-shopify-shop-domain"] === "string"
+        ? req.headers["x-shopify-shop-domain"]
+        : "";
+    const firstHeaderShop = rawHeaderShop.split(",")[0].trim().toLowerCase();
+    const candidateDomains = [
+      typeof payload?.shop_domain === "string" ? payload.shop_domain.trim().toLowerCase() : "",
+      typeof payload?.myshopify_domain === "string"
+        ? payload.myshopify_domain.trim().toLowerCase()
+        : "",
+      firstHeaderShop
+    ];
+    const shopDomain = candidateDomains.find((d) => isValidShopDomain(d)) || null;
 
     if (topic === "app/uninstalled" && shopDomain) {
       if (typeof store.clearShopAccessToken === "function") {
@@ -1124,7 +1473,9 @@ export function createAppServer(options = {}) {
     }
 
     if (topic === "app_subscriptions/update" && shopDomain) {
-      if (typeof store.upsertShop === "function") {
+      if (typeof store.updateShopBillingCache === "function") {
+        await Promise.resolve(store.updateShopBillingCache(shopDomain, null));
+      } else if (typeof store.upsertShop === "function") {
         const existingShop =
           typeof store.getShop === "function"
             ? await Promise.resolve(store.getShop(shopDomain))
@@ -1158,6 +1509,10 @@ export function createAppServer(options = {}) {
             store.upsertShop({
               shopDomain,
               accessToken: null,
+              refreshToken: null,
+              expiresAt: null,
+              refreshTokenExpiresAt: null,
+              billingCache: null,
               redactedAt: new Date().toISOString()
             })
           );
@@ -1180,15 +1535,22 @@ export function createAppServer(options = {}) {
       sendJson(res, 400, { ok: false, error: "Invalid or missing shop query parameter" });
       return;
     }
-    if (!shopifyApiKey) {
+    if (!shopifyApiKey || !shopifyApiSecret) {
       sendJson(res, 503, {
         ok: false,
-        error: "SHOPIFY_API_KEY is not configured; OAuth install requires Shopify app credentials"
+        error: "SHOPIFY_API_KEY and SHOPIFY_API_SECRET must be configured for OAuth install"
       });
       return;
     }
 
     pruneOAuthStates();
+    while (oauthStates.size >= MAX_OAUTH_STATES) {
+      const oldestKey = oauthStates.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      oauthStates.delete(oldestKey);
+    }
     const state = crypto.randomBytes(16).toString("hex");
     oauthStates.set(state, { shop, createdAt: Date.now() });
 
@@ -1220,7 +1582,10 @@ export function createAppServer(options = {}) {
     pruneOAuthStates();
     const savedState = oauthStates.get(state);
     const cookies = parseCookies(req.headers.cookie);
-    const cookieMatches = Boolean(cookies.shopfoil_oauth_state) && cookies.shopfoil_oauth_state === state;
+    const cookieMatches =
+      typeof cookies.shopfoil_oauth_state === "string" &&
+      cookies.shopfoil_oauth_state.length > 0 &&
+      timingSafeEqualStrings(cookies.shopfoil_oauth_state, state);
 
     if (!savedState || savedState.shop !== shop || !cookieMatches) {
       sendJson(res, 403, { ok: false, error: "Invalid or expired OAuth state nonce" });
@@ -1248,16 +1613,25 @@ export function createAppServer(options = {}) {
         expiring: 1
       });
     } else {
-      const tokenRes = await fetch(`https://${shop}/admin/oauth/access_token`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({
-          client_id: shopifyApiKey,
-          client_secret: shopifyApiSecret,
-          code,
-          expiring: 1
-        })
-      });
+      let tokenRes;
+      try {
+        tokenRes = await fetch(`https://${shop}/admin/oauth/access_token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            client_id: shopifyApiKey,
+            client_secret: shopifyApiSecret,
+            code,
+            expiring: 1
+          })
+        });
+      } catch (fetchErr) {
+        sendJson(res, 502, {
+          ok: false,
+          error: `Shopify token exchange network error: ${fetchErr?.message || "fetch failed"}`
+        });
+        return;
+      }
       if (!tokenRes.ok) {
         sendJson(res, 502, { ok: false, error: `Shopify token exchange failed with status ${tokenRes.status}` });
         return;
@@ -1289,6 +1663,7 @@ export function createAppServer(options = {}) {
             ? new Date(Date.now() + refreshExpiresIn * 1000).toISOString()
             : null,
         scope: tokenData.scope || REQUIRED_SCOPES.join(","),
+        billingCache: null,
         installedAt: new Date().toISOString()
       })
     );
@@ -1308,17 +1683,21 @@ export function createAppServer(options = {}) {
     res.end();
   }
 
-  async function buildOverview(shopDomain) {
+  async function buildOverview(shopDomain, { includeTokens = true } = {}) {
     const policy = await engine.getPolicy(shopDomain);
     const plansRaw = (await Promise.resolve(store.listPlans(shopDomain))) || [];
     const snapshotsRaw = (await Promise.resolve(store.listSnapshots(shopDomain))) || [];
     const receiptsRaw = (await Promise.resolve(store.listReceipts(shopDomain))) || [];
-    const tokensRaw = (await Promise.resolve(store.listApiTokens(shopDomain))) || [];
+    const tokensRaw = includeTokens
+      ? (await Promise.resolve(store.listApiTokens(shopDomain))) || []
+      : [];
 
     const plans = sortNewestFirst(plansRaw);
     const snapshots = sortNewestFirst(snapshotsRaw);
     const receipts = sortNewestFirst(receiptsRaw);
-    const tokens = sortNewestFirst(tokensRaw).map(sanitizeTokenRecord).filter(Boolean);
+    const tokens = includeTokens
+      ? sortNewestFirst(tokensRaw).map(sanitizeTokenRecord).filter(Boolean)
+      : [];
 
     const pendingApprovals = plans.filter((p) => p.status === "PENDING_APPROVAL").length;
     const deniedPlans = plans.filter((p) => p.status === "DENIED").length;
@@ -1390,7 +1769,7 @@ export function createAppServer(options = {}) {
 
       // Static frontend assets with Shopify frame-ancestors CSP
       if (method === "GET" && APP_UI_PATHS.has(pathname)) {
-        const html = renderIndexHtml(shopParam);
+        const html = renderIndexHtml(shopParam, hostParam);
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Content-Security-Policy": cspHeader,
@@ -1482,24 +1861,24 @@ export function createAppServer(options = {}) {
           return;
         }
         const shopDomain = auth.shopDomain;
-
-        if (!demoMode) {
-          await ensureFreshShopAccessToken(
-            shopDomain,
-            auth.authType === "session_token" ? auth.sessionToken : null
-          );
-        }
+        const sessionToken = auth.authType === "session_token" ? auth.sessionToken : null;
 
         if (method === "GET" && pathname === "/api/overview") {
-          const overview = await buildOverview(shopDomain);
+          const overview = await buildOverview(shopDomain, {
+            includeTokens: auth.authType !== "api_token"
+          });
           sendJson(res, 200, overview);
           return;
         }
 
         if (method === "GET" && pathname === "/api/billing") {
+          if (auth.authType === "api_token") {
+            sendJson(res, 403, { ok: false, error: ADMIN_SESSION_REQUIRED_ERROR });
+            return;
+          }
           const forceRefresh =
             url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
-          const billing = await resolveLiveBillingStatus(shopDomain, { forceRefresh });
+          const billing = await resolveLiveBillingStatus(shopDomain, { forceRefresh, sessionToken });
           sendJson(res, 200, billing);
           return;
         }
@@ -1537,32 +1916,60 @@ export function createAppServer(options = {}) {
           }
           const operation = body.operation.trim();
           const normalizedInputs = normalizePreviewInputs(operation, body.inputs);
+          if (!Array.isArray(normalizedInputs) || normalizedInputs.length === 0) {
+            sendJson(res, 400, {
+              ok: false,
+              error: "Field 'inputs' must contain at least one change item"
+            });
+            return;
+          }
+          if (!demoMode) {
+            await ensureFreshShopAccessToken(shopDomain, sessionToken);
+          }
+          const actor =
+            demoMode && typeof body.actor === "string" && body.actor.trim().length > 0
+              ? body.actor.trim()
+              : auth.actor;
           const result = await engine.previewPlan({
             shopDomain,
-            actor: body.actor || auth.actor,
+            actor,
             operation,
             inputs: normalizedInputs
           });
+          if (!Array.isArray(result?.diff?.changes) || result.diff.changes.length === 0) {
+            sendJson(res, 400, {
+              ok: false,
+              error: "Preview inputs produced zero changes"
+            });
+            return;
+          }
           sendJson(res, 200, { ok: true, ...result });
           return;
         }
 
         const planCommitMatch = pathname.match(/^\/api\/plans\/([^/]+)\/commit$/);
         if (method === "POST" && planCommitMatch) {
-          if (!(await requireActiveSubscription(shopDomain, res))) {
-            return;
-          }
-          const planId = decodeURIComponent(planCommitMatch[1]);
+          const planId = decodeRouteParam(planCommitMatch[1], "planId");
           const raw = await readRawBody(req);
           const body = parseJsonBuffer(raw);
+          if (!demoMode) {
+            await ensureFreshShopAccessToken(shopDomain, sessionToken);
+          }
+          if (!(await requireActiveSubscription(shopDomain, res, sessionToken))) {
+            return;
+          }
 
-          // API tokens must never bypass human approval by spoofing approvedBy
-          const approvedBy = auth.authType === "api_token" ? undefined : body.approvedBy;
+          const actor =
+            demoMode && typeof body.actor === "string" && body.actor.trim().length > 0
+              ? body.actor.trim()
+              : auth.actor;
+          // API tokens must never bypass human approval; non-API-token commits bind approvedBy strictly from auth.actor
+          const approvedBy = auth.authType === "api_token" ? undefined : auth.actor;
 
           const result = await engine.commitPlan({
             shopDomain,
             planId,
-            actor: body.actor || auth.actor,
+            actor,
             approvedBy
           });
           const status = resolveCommitStatusCode(result);
@@ -1583,18 +1990,20 @@ export function createAppServer(options = {}) {
             });
             return;
           }
-          if (!(await requireActiveSubscription(shopDomain, res))) {
+          const planId = decodeRouteParam(planApproveMatch[1], "planId");
+          const raw = await readRawBody(req);
+          parseJsonBuffer(raw);
+          if (!demoMode) {
+            await ensureFreshShopAccessToken(shopDomain, sessionToken);
+          }
+          if (!(await requireActiveSubscription(shopDomain, res, sessionToken))) {
             return;
           }
-          const planId = decodeURIComponent(planApproveMatch[1]);
-          const raw = await readRawBody(req);
-          const body = parseJsonBuffer(raw);
-          const approvedBy = body.approvedBy || auth.actor;
           const result = await engine.commitPlan({
             shopDomain,
             planId,
             actor: auth.actor,
-            approvedBy
+            approvedBy: auth.actor
           });
           const status = resolveCommitStatusCode(result);
           if (status !== 200) {
@@ -1611,14 +2020,17 @@ export function createAppServer(options = {}) {
             sendJson(res, 403, { ok: false, error: ADMIN_SESSION_REQUIRED_ERROR });
             return;
           }
-          const planId = decodeURIComponent(planRejectMatch[1]);
+          const planId = decodeRouteParam(planRejectMatch[1], "planId");
           const raw = await readRawBody(req);
           const body = parseJsonBuffer(raw);
           const result = await engine.rejectPlan({
             shopDomain,
             planId,
-            rejectedBy: body.rejectedBy || auth.actor,
-            reason: body.reason || "Rejected in Shopify Admin"
+            rejectedBy: auth.actor,
+            reason:
+              typeof body.reason === "string" && body.reason.trim().length > 0
+                ? body.reason.trim()
+                : "Rejected in Shopify Admin"
           });
           if (result && result.status === "NOT_FOUND") {
             sendJson(res, 404, { ok: false, ...result });
@@ -1640,16 +2052,25 @@ export function createAppServer(options = {}) {
 
         const snapshotRollbackMatch = pathname.match(/^\/api\/snapshots\/([^/]+)\/rollback$/);
         if (method === "POST" && snapshotRollbackMatch) {
-          if (!(await requireActiveSubscription(shopDomain, res))) {
-            return;
-          }
-          const snapshotId = decodeURIComponent(snapshotRollbackMatch[1]);
+          const snapshotId = decodeRouteParam(snapshotRollbackMatch[1], "snapshotId");
           const raw = await readRawBody(req);
           const body = parseJsonBuffer(raw);
+          if (!demoMode) {
+            await ensureFreshShopAccessToken(shopDomain, sessionToken);
+          }
+          if (!(await requireActiveSubscription(shopDomain, res, sessionToken))) {
+            return;
+          }
+          const actor =
+            demoMode && typeof body.actor === "string" && body.actor.trim().length > 0
+              ? body.actor.trim()
+              : auth.actor;
+          const approvedBy = auth.authType === "session_token" ? auth.actor : null;
           const result = await engine.rollbackSnapshot({
             shopDomain,
             snapshotId,
-            actor: body.actor || auth.actor,
+            actor,
+            approvedBy,
             force: Boolean(body.force)
           });
           if (result && result.status === "NOT_FOUND") {
@@ -1691,8 +2112,16 @@ export function createAppServer(options = {}) {
             }
             receiptObj = stored.receipt || stored;
           }
-          if (!receiptObj || typeof receiptObj !== "object") {
+          if (!isPlainObject(receiptObj)) {
             sendJson(res, 400, { ok: false, error: "Provide 'receipt' object or 'receiptId'" });
+            return;
+          }
+
+          const receiptShopDomain = String(receiptObj?.payload?.shopDomain || "")
+            .trim()
+            .toLowerCase();
+          if (receiptShopDomain !== shopDomain) {
+            sendJson(res, 404, { ok: false, error: "Receipt not found for authenticated shop" });
             return;
           }
 
@@ -1710,18 +2139,37 @@ export function createAppServer(options = {}) {
             (typeof engine?.getPublicKeyPem === "function" ? engine.getPublicKeyPem() : null) ??
             engine?.publicKeyPem ??
             "";
-          const trustedServerKey = Boolean(
-            !customPublicKey ||
-              (typeof serverPublicKeyPem === "string" &&
-                serverPublicKeyPem.trim().length > 0 &&
-                customPublicKey === serverPublicKeyPem.trim())
-          );
 
-          sendJson(res, 200, { ok: true, ...verification, trustedServerKey });
+          let trustedServerKey = true;
+          if (customPublicKey) {
+            const normalizedProvided = normalizeSpkiPem(customPublicKey);
+            const normalizedServer = normalizeSpkiPem(serverPublicKeyPem);
+            trustedServerKey = Boolean(
+              normalizedProvided && normalizedServer && normalizedProvided === normalizedServer
+            );
+          }
+
+          if (!trustedServerKey) {
+            sendJson(res, 200, {
+              ok: true,
+              ...verification,
+              valid: false,
+              trustedServerKey: false,
+              signatureValidWithProvidedKey: Boolean(verification?.valid),
+              reason: "Untrusted publicKeyPem: key does not match ShopFoil server signing key"
+            });
+            return;
+          }
+
+          sendJson(res, 200, { ok: true, ...verification, trustedServerKey: true });
           return;
         }
 
         if (method === "GET" && pathname === "/api/tokens") {
+          if (auth.authType === "api_token") {
+            sendJson(res, 403, { ok: false, error: ADMIN_SESSION_REQUIRED_ERROR });
+            return;
+          }
           const tokensRaw = (await Promise.resolve(store.listApiTokens(shopDomain))) || [];
           const tokens = sortNewestFirst(tokensRaw).map(sanitizeTokenRecord).filter(Boolean);
           sendJson(res, 200, { ok: true, shopDomain, tokens });
@@ -1740,11 +2188,15 @@ export function createAppServer(options = {}) {
               ? body.label.trim().slice(0, 80)
               : "Claude Code / Cursor";
           const created = await Promise.resolve(store.createApiToken(shopDomain, label));
+          const tokenId = created.tokenId ?? created.id ?? created.prefix;
           sendJson(res, 201, {
             ok: true,
-            shopDomain,
-            id: created.id ?? created.tokenId ?? created.tokenHash ?? created.prefix,
-            ...created
+            id: tokenId,
+            tokenId,
+            token: created.token,
+            prefix: created.prefix,
+            label: created.label,
+            createdAt: created.createdAt
           });
           return;
         }
@@ -1755,7 +2207,7 @@ export function createAppServer(options = {}) {
             sendJson(res, 403, { ok: false, error: ADMIN_SESSION_REQUIRED_ERROR });
             return;
           }
-          const tokenId = decodeURIComponent(tokenDeleteMatch[1]);
+          const tokenId = decodeRouteParam(tokenDeleteMatch[1], "tokenId");
           const revoked = await Promise.resolve(store.revokeApiToken(shopDomain, tokenId));
           if (revoked === false || revoked?.revoked === false) {
             sendJson(res, 404, { ok: false, error: `Token not found: ${tokenId}` });
@@ -1766,7 +2218,7 @@ export function createAppServer(options = {}) {
         }
 
         if (method === "GET" && pathname === "/api/demo/catalog") {
-          if (!mockShopify) {
+          if (!demoMode || !mockShopify) {
             sendJson(res, 404, { ok: false, error: "Demo catalog is only available in demo mode" });
             return;
           }
@@ -1784,8 +2236,12 @@ export function createAppServer(options = {}) {
         }
 
         if (method === "POST" && pathname === "/api/demo/simulate-drift") {
-          if (!mockShopify) {
+          if (!demoMode || !mockShopify) {
             sendJson(res, 404, { ok: false, error: "Drift simulation is only available in demo mode" });
+            return;
+          }
+          if (auth.authType === "api_token") {
+            sendJson(res, 403, { ok: false, error: ADMIN_SESSION_REQUIRED_ERROR });
             return;
           }
           const raw = await readRawBody(req);
@@ -1828,10 +2284,15 @@ export function createAppServer(options = {}) {
       sendJson(res, 404, { ok: false, error: `Not found: ${method} ${pathname}` });
     } catch (err) {
       const statusCode = resolveErrorStatus(err);
-      sendJson(res, statusCode, {
+      const extraHeaders = err?.retrySession ? SESSION_RETRY_HEADERS : {};
+      const payload = {
         ok: false,
         error: err?.message || "Internal server error"
-      });
+      };
+      if (typeof err?.code === "string" && err.code.length > 0) {
+        payload.code = err.code;
+      }
+      sendJson(res, statusCode, payload, extraHeaders);
     }
   }
 

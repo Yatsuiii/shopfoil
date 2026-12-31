@@ -123,6 +123,7 @@ const READ_DISCOUNT_BY_ID_QUERY = `
     codeDiscountNode(id: $id) {
       id
       codeDiscount {
+        __typename
         ... on DiscountCodeBasic {
           title
           status
@@ -134,14 +135,15 @@ const READ_DISCOUNT_BY_ID_QUERY = `
               code
             }
           }
-          customerSelection {
+          context {
             __typename
-            ... on DiscountCustomerAll {
-              allCustomers
+            ... on DiscountBuyerSelectionAll {
+              all
             }
           }
           customerGets {
             value {
+              __typename
               ... on DiscountPercentage {
                 percentage
               }
@@ -164,6 +166,7 @@ const READ_DISCOUNT_BY_CODE_QUERY = `
     codeDiscountNodeByCode(code: $code) {
       id
       codeDiscount {
+        __typename
         ... on DiscountCodeBasic {
           title
           status
@@ -175,14 +178,15 @@ const READ_DISCOUNT_BY_CODE_QUERY = `
               code
             }
           }
-          customerSelection {
+          context {
             __typename
-            ... on DiscountCustomerAll {
-              allCustomers
+            ... on DiscountBuyerSelectionAll {
+              all
             }
           }
           customerGets {
             value {
+              __typename
               ... on DiscountPercentage {
                 percentage
               }
@@ -553,6 +557,10 @@ function chunkArray(items, size) {
   return chunks;
 }
 
+function nowWholeSecondIso() {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
 function timestampsEqual(a, b) {
   if (a === b) {
     return true;
@@ -563,13 +571,48 @@ function timestampsEqual(a, b) {
   const ta = Date.parse(String(a));
   const tb = Date.parse(String(b));
   if (Number.isFinite(ta) && Number.isFinite(tb)) {
-    return ta === tb;
+    return Math.floor(ta / 1000) === Math.floor(tb / 1000);
   }
   return String(a) === String(b);
 }
 
+function isBasicPercentageDiscount(discount) {
+  if (!discount || typeof discount !== "object") {
+    return false;
+  }
+  if (discount.discountType && discount.discountType !== "DiscountCodeBasic") {
+    return false;
+  }
+  if (discount.valueType && discount.valueType !== "DiscountPercentage") {
+    return false;
+  }
+  return typeof discount.percentage === "number" && Number.isFinite(discount.percentage);
+}
+
+function assertBasicPercentageDiscount(discount) {
+  if (!isBasicPercentageDiscount(discount)) {
+    throw new Error(
+      "Only percentage-based DiscountCodeBasic discounts can be updated in v1; refusing to overwrite fixed-amount or non-basic discount"
+    );
+  }
+}
+
+function isUntargetedDiscount(d) {
+  if (!d || typeof d !== "object") {
+    return false;
+  }
+  const hasAllBuyers =
+    d.context !== undefined
+      ? d.context?.__typename === "DiscountBuyerSelectionAll" && d.context?.all === "ALL"
+      : d.customerSelection !== undefined
+        ? d.customerSelection?.__typename === "DiscountCustomerAll" &&
+          d.customerSelection?.allCustomers === true
+        : false;
+  return hasAllBuyers && d.allItems === true;
+}
+
 function assertUntargetedDiscount(discount) {
-  if (!discount || discount.allCustomers !== true || discount.allItems !== true) {
+  if (!isUntargetedDiscount(discount)) {
     throw new Error(
       "Updating targeted discounts with custom customer/item segments is not supported in v1; refusing to widen scope"
     );
@@ -581,10 +624,26 @@ function extractDiscountNode(node) {
     return null;
   }
   const d = node.codeDiscount;
+  const discountType = d.__typename ?? null;
+  const valueType = d.customerGets?.value?.__typename ?? null;
+  const isBasic = !discountType || discountType === "DiscountCodeBasic";
+  const isPctValue = !valueType || valueType === "DiscountPercentage";
   const primaryCode = d.codes?.nodes?.[0]?.code ?? null;
-  const rawPct = d.customerGets?.value?.percentage;
-  const allCustomers = d.customerSelection?.allCustomers === true;
-  const allItems = d.customerGets?.items?.allItems === true;
+  const rawPct =
+    isBasic && isPctValue ? d.customerGets?.value?.percentage : undefined;
+  const hasNumericPct = typeof rawPct === "number" && Number.isFinite(rawPct);
+  const allCustomers =
+    d.context !== undefined
+      ? d.context?.__typename === "DiscountBuyerSelectionAll" && d.context?.all === "ALL"
+      : d.customerSelection !== undefined
+        ? d.customerSelection?.__typename === "DiscountCustomerAll" &&
+          d.customerSelection?.allCustomers === true
+        : false;
+  const allItems =
+    d.customerGets?.items?.__typename !== undefined
+      ? d.customerGets.items.__typename === "AllDiscountItems" &&
+        d.customerGets.items.allItems === true
+      : d.customerGets?.items?.allItems === true;
   return {
     id: node.id,
     code: primaryCode,
@@ -592,10 +651,14 @@ function extractDiscountNode(node) {
     status: d.status ?? "ACTIVE",
     startsAt: d.startsAt ?? null,
     endsAt: d.endsAt ?? null,
-    percentage: pctFromShopifyFloat(rawPct),
+    percentage: hasNumericPct ? pctFromShopifyFloat(rawPct) : null,
     allCustomers,
     allItems,
-    customerSelectionType: d.customerSelection?.__typename ?? null,
+    discountType,
+    valueType,
+    context: d.context,
+    customerSelection: d.customerSelection,
+    customerSelectionType: d.context?.__typename ?? d.customerSelection?.__typename ?? null,
     itemsSelectionType: d.customerGets?.items?.__typename ?? null,
   };
 }
@@ -990,7 +1053,9 @@ export function createShopifyOperationsAdapter(graphqlClient) {
             field: "status",
             before: existing.status,
             after: "EXPIRED",
-            discountPct: existing.percentage,
+            ...(typeof existing.percentage === "number"
+              ? { discountPct: existing.percentage }
+              : {}),
             meta: {
               action: "deactivate",
               code: existing.code ?? item.code,
@@ -1003,14 +1068,16 @@ export function createShopifyOperationsAdapter(graphqlClient) {
           continue;
         }
 
-        const targetPct = Number(item.percentage);
-        if (!Number.isFinite(targetPct)) {
+        const rawTargetPct = Number(item.percentage);
+        if (!Number.isFinite(rawTargetPct)) {
           throw new Error(
             `Discount percentage must be a finite number for ${item.code ?? item.discountId}`
           );
         }
+        const targetPct = Number(rawTargetPct.toFixed(4));
 
         if (existing) {
+          assertBasicPercentageDiscount(existing);
           assertUntargetedDiscount(existing);
           const code = item.code ?? existing.code;
           const title = item.title ?? existing.title;
@@ -1034,6 +1101,13 @@ export function createShopifyOperationsAdapter(graphqlClient) {
               endsAt,
               allCustomers: existing.allCustomers,
               allItems: existing.allItems,
+              isBasicPercentage: true,
+              discountType: existing.discountType,
+              valueType: existing.valueType,
+              ...(existing.context !== undefined ? { context: existing.context } : {}),
+              ...(existing.customerSelection !== undefined
+                ? { customerSelection: existing.customerSelection }
+                : {}),
               beforeCode: existing.code,
               beforeTitle: existing.title,
               beforeStatus: existing.status,
@@ -1047,7 +1121,7 @@ export function createShopifyOperationsAdapter(graphqlClient) {
           }
           const code = String(item.code).trim();
           const title = item.title ?? code;
-          const startsAt = item.startsAt ?? new Date().toISOString();
+          const startsAt = item.startsAt ?? nowWholeSecondIso();
           const endsAt = item.endsAt ?? null;
           changes.push({
             entityType: "discount",
@@ -1204,7 +1278,15 @@ export function createShopifyOperationsAdapter(graphqlClient) {
       seenVariants.add(c.entityId);
       const live = variantMap.get(c.entityId);
       if (!live) {
-        throw new Error(`Cannot snapshot missing variant: ${c.entityId}`);
+        entities.push({
+          entityType: "variant",
+          entityId: c.entityId,
+          parentId: c.parentId ?? null,
+          existed: false,
+          mutatedFields: ["priceCents"],
+          before: null,
+        });
+        continue;
       }
       const product = live.product ?? {};
       entities.push({
@@ -1234,17 +1316,24 @@ export function createShopifyOperationsAdapter(graphqlClient) {
       }
       seenProducts.add(c.entityId);
       const live = productMap.get(c.entityId);
-      if (!live) {
-        throw new Error(`Cannot snapshot missing product: ${c.entityId}`);
-      }
       const mutatedFields = [
         ...new Set(
           changes
-            .filter((ch) => ch.entityType === "product" && ch.entityId === live.id)
+            .filter((ch) => ch.entityType === "product" && ch.entityId === c.entityId)
             .map((ch) => ch.field)
             .filter((f) => f === "title" || f === "status" || f === "tags")
         ),
       ];
+      if (!live) {
+        entities.push({
+          entityType: "product",
+          entityId: c.entityId,
+          existed: false,
+          mutatedFields,
+          before: null,
+        });
+        continue;
+      }
       entities.push({
         entityType: "product",
         entityId: live.id,
@@ -1280,6 +1369,7 @@ export function createShopifyOperationsAdapter(graphqlClient) {
         tags: [...(liveProduct?.tags ?? [])],
         collectionHandles: (liveProduct?.collections?.nodes ?? []).map((col) => col.handle),
         mutatedFields: ["value", "type"],
+        parentExisted: Boolean(liveProduct),
         existed: Boolean(liveMf),
         before: liveMf
           ? {
@@ -1313,6 +1403,7 @@ export function createShopifyOperationsAdapter(graphqlClient) {
         discountChanges.length > 0 &&
         discountChanges.every((ch) => ch.meta?.action === "deactivate");
       if (live && !isDeactivateOnly && discountChanges.some((ch) => ch.before !== null)) {
+        assertBasicPercentageDiscount(live);
         assertUntargetedDiscount(live);
       }
       const mutatedFields = isDeactivateOnly
@@ -1334,6 +1425,12 @@ export function createShopifyOperationsAdapter(graphqlClient) {
               code: live.code,
               allCustomers: live.allCustomers,
               allItems: live.allItems,
+              ...(live.discountType ? { discountType: live.discountType } : {}),
+              ...(live.valueType ? { valueType: live.valueType } : {}),
+              ...(live.context !== undefined ? { context: live.context } : {}),
+              ...(live.customerSelection !== undefined
+                ? { customerSelection: live.customerSelection }
+                : {}),
             }
           : null,
       });
@@ -1346,17 +1443,24 @@ export function createShopifyOperationsAdapter(graphqlClient) {
       }
       seenPages.add(c.entityId);
       const live = await fetchPage(c.entityId);
-      if (!live) {
-        throw new Error(`Cannot snapshot missing page: ${c.entityId}`);
-      }
       const mutatedFields = [
         ...new Set(
           changes
-            .filter((ch) => ch.entityType === "page" && ch.entityId === live.id)
+            .filter((ch) => ch.entityType === "page" && ch.entityId === c.entityId)
             .map((ch) => ch.field)
             .filter((f) => f === "title" || f === "body")
         ),
       ];
+      if (!live) {
+        entities.push({
+          entityType: "page",
+          entityId: c.entityId,
+          existed: false,
+          mutatedFields,
+          before: null,
+        });
+        continue;
+      }
       entities.push({
         entityType: "page",
         entityId: live.id,
@@ -1437,22 +1541,24 @@ export function createShopifyOperationsAdapter(graphqlClient) {
           id: c.entityId,
           price: centsToMoneyString(c.after),
         }));
-        const { data } = await graphqlClient.query(
-          PRODUCT_VARIANTS_BULK_UPDATE_MUTATION,
-          { productId, variants: variantsInput }
-        );
-        const payload = data?.productVariantsBulkUpdate ?? {};
-        const errors = payload.userErrors ?? [];
-        const updated = payload.productVariants ?? [];
-        userErrors.push(...errors);
-        appliedCount += updated.length;
-        mutationLog.push({
-          mutation: "productVariantsBulkUpdate",
-          productId,
-          requestedCount: variantsInput.length,
-          appliedCount: updated.length,
-          userErrorCount: errors.length,
-        });
+        for (const batch of chunkArray(variantsInput, MAX_NODES_BATCH_SIZE)) {
+          const { data } = await graphqlClient.query(
+            PRODUCT_VARIANTS_BULK_UPDATE_MUTATION,
+            { productId, variants: batch }
+          );
+          const payload = data?.productVariantsBulkUpdate ?? {};
+          const errors = payload.userErrors ?? [];
+          const updated = payload.productVariants ?? [];
+          userErrors.push(...errors);
+          appliedCount += updated.length;
+          mutationLog.push({
+            mutation: "productVariantsBulkUpdate",
+            productId,
+            requestedCount: batch.length,
+            appliedCount: updated.length,
+            userErrorCount: errors.length,
+          });
+        }
       }
       return { appliedCount, userErrors, mutationLog };
     }
@@ -1552,9 +1658,9 @@ export function createShopifyOperationsAdapter(graphqlClient) {
         const basicCodeDiscount = {
           title: change.meta?.title ?? change.meta?.code ?? "ShopFoil Discount",
           code: change.meta?.code,
-          startsAt: change.meta?.startsAt ?? new Date().toISOString(),
+          startsAt: change.meta?.startsAt ?? nowWholeSecondIso(),
           endsAt: change.meta?.endsAt ?? null,
-          customerSelection: { all: true },
+          context: { all: "ALL" },
           customerGets: {
             value: {
               percentage: shopifyFloatFromPct(change.after),
@@ -1581,11 +1687,15 @@ export function createShopifyOperationsAdapter(graphqlClient) {
             userErrorCount: errors.length,
           });
         } else {
-          if (change.meta?.allCustomers !== true || change.meta?.allItems !== true) {
+          if (
+            change.meta?.isBasicPercentage !== true ||
+            !isUntargetedDiscount(change.meta)
+          ) {
             const live = await fetchDiscount({
               discountId: change.entityId,
               code: change.meta?.code,
             });
+            assertBasicPercentageDiscount(live);
             assertUntargetedDiscount(live);
           }
           const { data } = await graphqlClient.query(
@@ -1797,6 +1907,8 @@ export function createShopifyOperationsAdapter(graphqlClient) {
         } else if (change.entityType === "metafield") {
           const liveProduct = productMap.get(change.parentId);
           const { namespace, key, type: expectedType } = extractMetafieldParts(change);
+          const isCreateFailed =
+            change.meta?.action === "create_failed" || change.action === "create_failed";
           const liveMf = (liveProduct?.metafields?.nodes ?? []).find(
             (m) => m.namespace === namespace && m.key === key
           );
@@ -1805,26 +1917,40 @@ export function createShopifyOperationsAdapter(graphqlClient) {
           readbackRecords.push({
             entityType: "metafield",
             entityId: change.entityId,
+            ...(liveMf?.id ? { resolvedEntityId: liveMf.id } : {}),
             parentId: change.parentId,
+            namespace,
+            key,
             field: change.field,
             actual,
             type: actualType,
           });
-          if (actual !== change.after) {
-            mismatches.push({
-              entityId: change.entityId,
-              field: change.field,
-              expected: change.after,
-              actual,
-            });
-          }
-          if (expectedType && actualType !== expectedType) {
-            mismatches.push({
-              entityId: change.entityId,
-              field: `${change.field}:type`,
-              expected: expectedType,
-              actual: actualType,
-            });
+          if (isCreateFailed) {
+            if (actual !== null) {
+              mismatches.push({
+                entityId: change.entityId,
+                field: change.field,
+                expected: null,
+                actual,
+              });
+            }
+          } else {
+            if (actual !== change.after) {
+              mismatches.push({
+                entityId: change.entityId,
+                field: change.field,
+                expected: change.after,
+                actual,
+              });
+            }
+            if (expectedType && change.after !== null && actualType !== expectedType) {
+              mismatches.push({
+                entityId: change.entityId,
+                field: `${change.field}:type`,
+                expected: expectedType,
+                actual: actualType,
+              });
+            }
           }
         }
       }
@@ -1834,8 +1960,34 @@ export function createShopifyOperationsAdapter(graphqlClient) {
           discountId: change.entityId,
           code: change.meta?.code,
         });
-        const action = change.meta?.action ?? (change.before === null ? "create" : "update");
+        const action =
+          change.meta?.action ??
+          change.action ??
+          (change.before === null ? "create" : "update");
         const resolvedId = live?.id ?? change.entityId;
+        if (action === "create_failed") {
+          const actual = live ? (live.percentage ?? live.status ?? "EXISTS") : null;
+          readbackRecords.push({
+            entityType: "discount",
+            entityId: resolvedId,
+            code: live?.code ?? change.meta?.code ?? null,
+            field: change.field,
+            actual,
+            title: live?.title ?? null,
+            status: live?.status ?? null,
+            startsAt: live?.startsAt ?? null,
+            endsAt: live?.endsAt ?? null,
+          });
+          if (live !== null) {
+            mismatches.push({
+              entityId: resolvedId,
+              field: change.field,
+              expected: null,
+              actual,
+            });
+          }
+          continue;
+        }
         const actual =
           change.field === "status"
             ? (live?.status ?? null)
@@ -1862,11 +2014,40 @@ export function createShopifyOperationsAdapter(graphqlClient) {
         if (action !== "deactivate") {
           if (action === "create") {
             const actualStatus = live?.status ?? null;
-            if (actualStatus !== "ACTIVE") {
+            if (change.meta?.status !== undefined) {
+              if (actualStatus !== change.meta.status) {
+                mismatches.push({
+                  entityId: resolvedId,
+                  field: "status",
+                  expected: change.meta.status,
+                  actual: actualStatus,
+                });
+              }
+            } else {
+              const startsAtMs = change.meta?.startsAt
+                ? Date.parse(String(change.meta.startsAt))
+                : Number.NaN;
+              const isFutureScheduled =
+                Number.isFinite(startsAtMs) && startsAtMs > Date.now();
+              const allowedStatuses = isFutureScheduled
+                ? ["ACTIVE", "SCHEDULED"]
+                : ["ACTIVE"];
+              if (!allowedStatuses.includes(actualStatus)) {
+                mismatches.push({
+                  entityId: resolvedId,
+                  field: "status",
+                  expected: isFutureScheduled ? "SCHEDULED" : "ACTIVE",
+                  actual: actualStatus,
+                });
+              }
+            }
+          } else if (change.meta?.status !== undefined) {
+            const actualStatus = live?.status ?? null;
+            if (actualStatus !== change.meta.status) {
               mismatches.push({
                 entityId: resolvedId,
                 field: "status",
-                expected: "ACTIVE",
+                expected: change.meta.status,
                 actual: actualStatus,
               });
             }
@@ -1930,7 +2111,25 @@ export function createShopifyOperationsAdapter(graphqlClient) {
             id: change.entityId,
             path: change.meta?.path,
           });
-          if (change.after === "DELETE") {
+          const action = change.meta?.action ?? change.action;
+          if (action === "create_failed") {
+            const actual = live ? live.target : null;
+            readbackRecords.push({
+              entityType: "redirect",
+              entityId: live?.id ?? change.entityId,
+              path: live ? normalizePath(live.path) : null,
+              field: "target",
+              actual,
+            });
+            if (live !== null) {
+              mismatches.push({
+                entityId: live.id ?? change.entityId,
+                field: "target",
+                expected: null,
+                actual,
+              });
+            }
+          } else if (change.after === "DELETE") {
             const actual = live ? live.target : "DELETED";
             readbackRecords.push({
               entityType: "redirect",
@@ -1988,6 +2187,7 @@ export function createShopifyOperationsAdapter(graphqlClient) {
       verified: mismatches.length === 0,
       mismatches,
       readbackHash: sha256Hex(canonicalStringify(canonicalReadback)),
+      readbackRecords: canonicalReadback,
     };
   }
 
@@ -2022,13 +2222,15 @@ export function createShopifyOperationsAdapter(graphqlClient) {
         price:
           e.before?.price ?? centsToMoneyString(e.before?.priceCents ?? 0),
       }));
-      const { data } = await graphqlClient.query(
-        PRODUCT_VARIANTS_BULK_UPDATE_MUTATION,
-        { productId, variants: variantsInput }
-      );
-      const res = data?.productVariantsBulkUpdate ?? {};
-      userErrors.push(...(res.userErrors ?? []));
-      restoredCount += (res.productVariants ?? []).length;
+      for (const batch of chunkArray(variantsInput, MAX_NODES_BATCH_SIZE)) {
+        const { data } = await graphqlClient.query(
+          PRODUCT_VARIANTS_BULK_UPDATE_MUTATION,
+          { productId, variants: batch }
+        );
+        const res = data?.productVariantsBulkUpdate ?? {};
+        userErrors.push(...(res.userErrors ?? []));
+        restoredCount += (res.productVariants ?? []).length;
+      }
     }
 
     // 2. Restore products (field-scoped to entity.mutatedFields so unmodified fields are never clobbered).
@@ -2084,9 +2286,9 @@ export function createShopifyOperationsAdapter(graphqlClient) {
       userErrors.push(...(res.userErrors ?? []));
       restoredCount += (res.metafields ?? []).length;
     }
-    if (mfsToDelete.length > 0) {
+    for (const batch of chunkArray(mfsToDelete, MAX_NODES_BATCH_SIZE)) {
       const { data } = await graphqlClient.query(METAFIELDS_DELETE_MUTATION, {
-        metafields: mfsToDelete,
+        metafields: batch,
       });
       const res = data?.metafieldsDelete ?? {};
       userErrors.push(...(res.userErrors ?? []));
@@ -2118,8 +2320,25 @@ export function createShopifyOperationsAdapter(graphqlClient) {
           entity.mutatedFields[0] === "status";
 
         let updatedOk = true;
+        let statusOk = true;
+
         if (!isStatusOnly) {
+          assertBasicPercentageDiscount(entity.before);
           assertUntargetedDiscount(entity.before);
+
+          if (
+            entity.before.status === "ACTIVE" ||
+            entity.before.status === "SCHEDULED"
+          ) {
+            const actRes = await graphqlClient.query(
+              DISCOUNT_CODE_ACTIVATE_MUTATION,
+              { id: entity.entityId }
+            );
+            const actErrs = actRes.data?.discountCodeActivate?.userErrors ?? [];
+            userErrors.push(...actErrs);
+            statusOk = actErrs.length === 0;
+          }
+
           const { data } = await graphqlClient.query(
             DISCOUNT_CODE_BASIC_UPDATE_MUTATION,
             {
@@ -2129,7 +2348,7 @@ export function createShopifyOperationsAdapter(graphqlClient) {
                 code: entity.before.code,
                 startsAt: entity.before.startsAt,
                 endsAt: entity.before.endsAt,
-                customerSelection: { all: true },
+                context: { all: "ALL" },
                 customerGets: {
                   value: {
                     percentage: shopifyFloatFromPct(entity.before.percentage),
@@ -2143,10 +2362,21 @@ export function createShopifyOperationsAdapter(graphqlClient) {
           const errs = res.userErrors ?? [];
           userErrors.push(...errs);
           updatedOk = Boolean(res.codeDiscountNode) && errs.length === 0;
-        }
 
-        let statusOk = true;
-        if (entity.before.status === "ACTIVE") {
+          if (entity.before.status === "EXPIRED") {
+            const deactRes = await graphqlClient.query(
+              DISCOUNT_CODE_DEACTIVATE_MUTATION,
+              { id: entity.entityId }
+            );
+            const deactErrs =
+              deactRes.data?.discountCodeDeactivate?.userErrors ?? [];
+            userErrors.push(...deactErrs);
+            statusOk = deactErrs.length === 0;
+          }
+        } else if (
+          entity.before.status === "ACTIVE" ||
+          entity.before.status === "SCHEDULED"
+        ) {
           const actRes = await graphqlClient.query(
             DISCOUNT_CODE_ACTIVATE_MUTATION,
             { id: entity.entityId }
@@ -2154,12 +2384,43 @@ export function createShopifyOperationsAdapter(graphqlClient) {
           const actErrs = actRes.data?.discountCodeActivate?.userErrors ?? [];
           userErrors.push(...actErrs);
           statusOk = actErrs.length === 0;
+
+          if (
+            entity.before.endsAt != null &&
+            isBasicPercentageDiscount(entity.before) &&
+            isUntargetedDiscount(entity.before)
+          ) {
+            const { data } = await graphqlClient.query(
+              DISCOUNT_CODE_BASIC_UPDATE_MUTATION,
+              {
+                id: entity.entityId,
+                basicCodeDiscount: {
+                  title: entity.before.title,
+                  code: entity.before.code,
+                  startsAt: entity.before.startsAt,
+                  endsAt: entity.before.endsAt,
+                  context: { all: "ALL" },
+                  customerGets: {
+                    value: {
+                      percentage: shopifyFloatFromPct(entity.before.percentage),
+                    },
+                    items: { all: true },
+                  },
+                },
+              }
+            );
+            const res = data?.discountCodeBasicUpdate ?? {};
+            const errs = res.userErrors ?? [];
+            userErrors.push(...errs);
+            updatedOk = Boolean(res.codeDiscountNode) && errs.length === 0;
+          }
         } else if (entity.before.status === "EXPIRED") {
           const deactRes = await graphqlClient.query(
             DISCOUNT_CODE_DEACTIVATE_MUTATION,
             { id: entity.entityId }
           );
-          const deactErrs = deactRes.data?.discountCodeDeactivate?.userErrors ?? [];
+          const deactErrs =
+            deactRes.data?.discountCodeDeactivate?.userErrors ?? [];
           userErrors.push(...deactErrs);
           statusOk = deactErrs.length === 0;
         }

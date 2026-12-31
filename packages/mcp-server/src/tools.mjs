@@ -865,6 +865,12 @@ export async function executeTool(backend, toolName, rawArgs = {}) {
         planId,
         actor
       });
+      const isPartialFailure =
+        result.partialFailure === true || result.status === "PARTIAL_FAILURE";
+      const graphqlWritesExecuted =
+        result.graphqlWritesExecuted ??
+        result.graphql_writes_executed ??
+        (isPartialFailure ? null : result.committed ? undefined : 0);
       const payload = {
         ...result,
         plan_id: result.planId ?? planId,
@@ -873,8 +879,7 @@ export async function executeTool(backend, toolName, rawArgs = {}) {
         snapshotId: result.snapshotId ?? result.snapshot_id ?? null,
         receipt_id: result.receiptId ?? result.receipt_id ?? null,
         receiptId: result.receiptId ?? result.receipt_id ?? null,
-        graphql_writes_executed:
-          result.graphqlWritesExecuted ?? result.graphql_writes_executed ?? (result.committed ? undefined : 0)
+        graphql_writes_executed: graphqlWritesExecuted
       };
       return buildJsonToolResponse(payload);
     }
@@ -1187,7 +1192,10 @@ export function createRemoteBackend({ baseUrl, token, shopDomain, fetchImpl = gl
         allowPolicyRefusal &&
         parsed &&
         typeof parsed === "object" &&
-        (parsed.committed === false || parsed.rolledBack === false)
+        (parsed.committed === false ||
+          parsed.rolledBack === false ||
+          parsed.code === "SUBSCRIPTION_REQUIRED" ||
+          response.status === 402)
       ) {
         return parsed;
       }

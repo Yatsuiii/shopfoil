@@ -90,6 +90,7 @@ packages/core/             Canonical JSON/SHA-256, fail-closed policy engine, di
 packages/shopify-graphql/  Shopify 2026-10 GraphQL client, operations adapter, and fault-injectable simulator
 packages/mcp-server/       Stdio JSON-RPC 2.0 MCP server CLI (--demo and --setup)
 apps/shopify-admin/        Embedded Shopify Admin HTTP server, OAuth/JWT/HMAC auth, and Daylight Ledger UI
+apps/cloudflare-worker/    Cloudflare Workers edge runtime, D1 SQLite store, AES-256-GCM encryption, and execution locks
 tests/                     Node built-in test suite (node --test)
 ```
 

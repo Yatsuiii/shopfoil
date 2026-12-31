@@ -11,6 +11,8 @@ const state = {
   selectedPlanId: null,
   selectedSnapshotId: null,
   inlineVerifyResults: {},
+  rollbackConflicts: {},
+  rollbackConflictModal: null,
   selectedClient: "claude-code",
   lastMintedToken: null,
   modalReceipt: null,
@@ -248,7 +250,16 @@ async function apiRequest(method, url, body, { retried = false } = {}) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
   }
-  const res = await fetch(url, init);
+  let res;
+  try {
+    res = await fetch(url, init);
+  } catch {
+    return {
+      status: 0,
+      ok: false,
+      data: { ok: false, error: "Network error reaching ShopFoil server" }
+    };
+  }
   if (
     res.status === 401 &&
     !retried &&
@@ -293,6 +304,12 @@ function polarisStatusBadge(status) {
     case "COMMITTED_WITH_DRIFT":
     case "DRIFT_DETECTED":
       return `<span class="p-badge p-badge-critical"><span class="p-dot p-dot-critical"></span>Drift detected</span>`;
+    case "PARTIAL_FAILURE":
+      return `<span class="p-badge p-badge-critical"><span class="p-dot p-dot-critical"></span>Partial failure</span>`;
+    case "STALE_PLAN_CONFLICT":
+      return `<span class="p-badge p-badge-warning"><span class="p-dot p-dot-warning"></span>Stale conflict</span>`;
+    case "ROLLBACK_FAILED":
+      return `<span class="p-badge p-badge-critical"><span class="p-dot p-dot-critical"></span>Rollback failed</span>`;
     case "ROLLED_BACK":
       return `<span class="p-badge p-badge-neutral"><span class="p-dot p-dot-neutral"></span>Rolled back</span>`;
     case "REJECTED":
@@ -457,6 +474,18 @@ function renderPlanInspector(plan, protectedTagSet) {
       ? `<div class="p-zero-write-note">Blocked before mutation: <strong class="mono">0 GraphQL writes executed</strong>. Store guardrails prevented this plan from reaching Shopify.</div>`
       : "";
 
+  const partialFailureHtml =
+    plan.status === "PARTIAL_FAILURE"
+      ? `<div class="p-banner p-banner-critical" style="margin-top: 10px; margin-bottom: 0;">
+           <div class="p-banner-body">
+             <strong>Partial failure during commit.</strong>
+             ${plan.snapshotId ? ` Recovery pre-write snapshot: <strong class="mono">${escapeHtml(plan.snapshotId)}</strong>.` : ""}
+             Inspect the Snapshots tab to review read-back state and roll back.
+           </div>
+           ${plan.snapshotId ? `<div class="p-banner-actions"><button type="button" class="p-btn p-btn-secondary p-btn-sm" data-action="inspect-recovery-snapshot" data-snapshot-id="${escapeHtml(plan.snapshotId)}">Open recovery snapshot</button></div>` : ""}
+         </div>`
+      : "";
+
   return `
     <tr class="p-inspector-row">
       <td colspan="6">
@@ -487,6 +516,7 @@ function renderPlanInspector(plan, protectedTagSet) {
             </table>
           </div>
           ${zeroWriteHtml}
+          ${partialFailureHtml}
         </div>
       </td>
     </tr>`;
@@ -600,13 +630,28 @@ function findReceiptForSnapshot(snapshot, receipts) {
 }
 
 function renderSnapshotInspector(snap, linkedReceipt) {
+  const snapId = snapshotIdOf(snap);
   const recId = linkedReceipt ? receiptIdOf(linkedReceipt) : "";
   const mismatches = Array.isArray(linkedReceipt?.mismatches) ? linkedReceipt.mismatches : [];
   const verifyState = recId ? state.inlineVerifyResults[recId] : null;
+  const conflictState = snapId ? state.rollbackConflicts[snapId] : null;
 
   const verifyHtml = verifyState
     ? `<div class="p-banner ${verifyState.valid ? "p-banner-success" : "p-banner-critical"}" style="margin-bottom: 12px;">${escapeHtml(verifyState.message)}</div>`
     : "";
+
+  const conflictHtml =
+    conflictState && Array.isArray(conflictState.mismatches) && conflictState.mismatches.length > 0
+      ? `
+        <div class="p-banner p-banner-warning" style="margin-bottom: 10px;">
+          <div class="p-banner-body">
+            <strong>Rollback conflict (409):</strong> ${escapeHtml(conflictState.reason || "Live Shopify state changed since commit.")}
+          </div>
+          <div class="p-banner-actions">
+            <button type="button" class="p-btn p-btn-critical-outline p-btn-sm" data-action="open-rollback-conflict" data-snapshot-id="${escapeHtml(snapId)}">Review &amp; force rollback</button>
+          </div>
+        </div>`
+      : "";
 
   const mismatchHtml =
     mismatches.length > 0
@@ -678,6 +723,7 @@ function renderSnapshotInspector(snap, linkedReceipt) {
             </div>
           </div>
           ${verifyHtml}
+          ${conflictHtml}
           ${mismatchHtml}
           <div class="p-subtable-wrap">
             <table class="p-subtable">
@@ -734,11 +780,19 @@ function renderSnapshots() {
       let statusBadge = `<span class="p-badge p-badge-neutral">Pending</span>`;
       if (isRolledBack) {
         statusBadge = polarisStatusBadge("ROLLED_BACK");
+      } else if (snap.status === "ROLLBACK_FAILED") {
+        statusBadge = polarisStatusBadge("ROLLBACK_FAILED");
       } else if (linkedReceipt) {
         statusBadge = linkedReceipt.verified
           ? polarisStatusBadge("VERIFIED")
           : polarisStatusBadge("DRIFT_DETECTED");
       }
+
+      const rollbackLabel = isRolledBack
+        ? "Rolled back"
+        : snap.status === "ROLLBACK_FAILED"
+          ? "Retry rollback"
+          : "1-click rollback";
 
       const rowHtml = `
         <tr class="p-row-clickable ${isSelected ? "p-row-selected" : ""}" data-select-snapshot="${escapeHtml(snapId)}">
@@ -763,7 +817,7 @@ function renderSnapshots() {
                   : ""
               }
               <button type="button" class="p-btn ${isRolledBack ? "p-btn-secondary" : "p-btn-primary"} p-btn-sm" data-action="rollback-snapshot" data-snapshot-id="${escapeHtml(snapId)}" ${isRolledBack ? "disabled" : ""}>
-                ${isRolledBack ? "Rolled back" : "1-click rollback"}
+                ${rollbackLabel}
               </button>
             </div>
           </td>
@@ -889,7 +943,7 @@ function renderTokensAndSetup() {
   }
 
   const origin = window.location.origin;
-  const tokenPlaceholder = state.lastMintedToken || "sf_live_replace_with_your_token";
+  const tokenPlaceholder = state.lastMintedToken || "sf_tok_replace_with_your_token";
   const client = state.selectedClient;
 
   const cliEl = document.getElementById("snippet-cli");
@@ -1097,8 +1151,51 @@ function openShopifyPricing() {
   showToast("Shopify App Pricing URL is unavailable. Retry billing check or reload the app.", "err");
 }
 
+function openRollbackConflictModal(snapshotId, reason, mismatches) {
+  const modal = document.getElementById("rollback-conflict-modal");
+  const sub = document.getElementById("rollback-conflict-sub");
+  const reasonEl = document.getElementById("rollback-conflict-reason");
+  const tbody = document.getElementById("rollback-conflict-tbody");
+  if (!modal || !tbody) {
+    return;
+  }
+  const items = Array.isArray(mismatches) ? mismatches : [];
+  state.rollbackConflictModal = { snapshotId, reason, mismatches: items };
+  if (sub) {
+    sub.textContent = `Snapshot ${snapshotId}`;
+  }
+  if (reasonEl) {
+    reasonEl.textContent =
+      reason ||
+      "Live Shopify state changed since this snapshot was committed. Review the mismatches below before forcing rollback.";
+  }
+  tbody.innerHTML =
+    items.length > 0
+      ? items
+          .map(
+            (m) => `
+            <tr>
+              <td class="mono">${escapeHtml(m.entityId || "-")}</td>
+              <td class="mono">${escapeHtml(m.field || "-")}</td>
+              <td class="mono col-right">${escapeHtml(formatFieldValue(m.field, m.expected))}</td>
+              <td class="mono col-right delta-neg">${escapeHtml(formatFieldValue(m.field, m.actual))}</td>
+            </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="4" class="p-muted">External changes were detected since commit.</td></tr>`;
+  modal.classList.remove("hidden");
+}
+
+function closeRollbackConflictModal() {
+  const modal = document.getElementById("rollback-conflict-modal");
+  if (modal) {
+    modal.classList.add("hidden");
+  }
+  state.rollbackConflictModal = null;
+}
+
 function handleWriteActionError(res, fallbackMessage) {
-  const code = String(res?.data?.code || "").toUpperCase();
+  const code = String(res?.data?.code || res?.data?.status || "").toUpperCase();
   if (res?.status === 402 || code === "SUBSCRIPTION_REQUIRED") {
     if (res?.data?.pricingUrl) {
       state.billing = {
@@ -1119,6 +1216,21 @@ function handleWriteActionError(res, fallbackMessage) {
     return;
   }
 
+  if (res?.status === 502 && (code === "PARTIAL_FAILURE" || res?.data?.partialFailure)) {
+    const recoverySnapId = res?.data?.snapshotId || "";
+    if (recoverySnapId) {
+      state.selectedSnapshotId = recoverySnapId;
+    }
+    const recoveryHint = recoverySnapId
+      ? ` Recovery snapshot ${recoverySnapId} was captured before mutation. Open the Snapshots tab to roll back.`
+      : " Open the Snapshots tab to inspect recovery state.";
+    showToast(
+      `Partial failure (502): ${res?.data?.error || res?.data?.reason || "Mutation failed mid-batch"}.${recoveryHint}`,
+      "err"
+    );
+    return;
+  }
+
   if (res?.status === 409) {
     if (code === "STALE_PLAN_CONFLICT") {
       showToast(
@@ -1130,10 +1242,16 @@ function handleWriteActionError(res, fallbackMessage) {
       return;
     }
     if (code === "ROLLBACK_CONFLICT") {
+      const mismatches = Array.isArray(res?.data?.mismatches) ? res.data.mismatches : [];
+      const mismatchSummary =
+        mismatches.length > 0
+          ? ` (${mismatches.length} mismatch(es): ${mismatches
+              .slice(0, 2)
+              .map((m) => `${m.field || "field"} expected ${formatFieldValue(m.field, m.expected)}, live ${formatFieldValue(m.field, m.actual)}`)
+              .join("; ")})`
+          : "";
       showToast(
-        res?.data?.reason ||
-          res?.data?.error ||
-          "Store state changed since commit (409 rollback conflict). Inspect current store values before retrying.",
+        `${res?.data?.reason || res?.data?.error || "Store state changed since commit (409 rollback conflict)"}${mismatchSummary}`,
         "warn"
       );
       return;
@@ -1154,10 +1272,11 @@ function renderAll(forcePolicyReset = false) {
   renderTokensAndSetup();
 }
 
-async function refreshData(forcePolicyReset = false) {
+async function refreshData(forcePolicyReset = false, { refreshBilling = false } = {}) {
+  const billingUrl = refreshBilling ? "/api/billing?refresh=1" : "/api/billing";
   const [res, billingRes] = await Promise.all([
     apiRequest("GET", "/api/overview"),
-    apiRequest("GET", "/api/billing")
+    apiRequest("GET", billingUrl)
   ]);
   if (!res.ok) {
     showToast(res.data?.error || "Failed to load ShopFoil overview", "err");
@@ -1358,6 +1477,43 @@ async function savePolicyForm() {
   }
 }
 
+async function executeRollbackRequest(snapshotId, { force = false } = {}) {
+  const res = await apiRequest(
+    "POST",
+    `/api/snapshots/${encodeURIComponent(snapshotId)}/rollback`,
+    force ? { force: true } : {}
+  );
+  if (res.ok) {
+    delete state.rollbackConflicts[snapshotId];
+    closeRollbackConflictModal();
+    const verified = res.data?.verified !== false;
+    showToast(
+      verified
+        ? `Rolled back ${snapshotId} and verified pre-write state restored`
+        : `Rollback executed for ${snapshotId}, but post-rollback verification found mismatches`,
+      verified ? "ok" : "warn"
+    );
+    await refreshData();
+    return;
+  }
+
+  handleWriteActionError(res, "Rollback failed");
+  const code = String(res?.data?.code || res?.data?.status || "").toUpperCase();
+  if (res.status === 409 && code === "ROLLBACK_CONFLICT") {
+    const mismatches = Array.isArray(res?.data?.mismatches) ? res.data.mismatches : [];
+    const reason =
+      res?.data?.reason ||
+      res?.data?.error ||
+      "Live Shopify state changed since commit; review mismatches before forcing rollback.";
+    state.rollbackConflicts[snapshotId] = { reason, mismatches };
+    state.selectedSnapshotId = snapshotId;
+    openRollbackConflictModal(snapshotId, reason, mismatches);
+  }
+  if (res.status === 403 || res.status === 409 || res.status === 502) {
+    await refreshData();
+  }
+}
+
 async function handleActionClick(target) {
   const action = target.dataset.action;
   if (!action) {
@@ -1371,25 +1527,47 @@ async function handleActionClick(target) {
     return;
   }
 
+  if (action === "inspect-recovery-snapshot") {
+    const snapshotId = target.dataset.snapshotId;
+    if (snapshotId) {
+      state.selectedSnapshotId = snapshotId;
+      switchTab("snapshots");
+      renderSnapshots();
+    }
+    return;
+  }
+
+  if (action === "open-rollback-conflict") {
+    const snapshotId = target.dataset.snapshotId;
+    const conflict = snapshotId ? state.rollbackConflicts[snapshotId] : null;
+    if (snapshotId && conflict) {
+      openRollbackConflictModal(snapshotId, conflict.reason, conflict.mismatches);
+    }
+    return;
+  }
+
   if (action === "approve-plan") {
     const planId = target.dataset.planId;
     target.disabled = true;
-    const res = await apiRequest("POST", `/api/plans/${encodeURIComponent(planId)}/approve`, {});
-    if (res.ok) {
-      const verified = res.data?.verified !== false;
-      showToast(
-        verified
-          ? `Approved and applied ${planId} with verified GraphQL read-back`
-          : `Applied ${planId}, but read-back detected drift. Inspect Snapshots tab.`,
-        verified ? "ok" : "err"
-      );
-      await refreshData();
-    } else {
-      target.disabled = false;
-      handleWriteActionError(res, "Approval failed");
-      if (res.status === 409) {
+    try {
+      const res = await apiRequest("POST", `/api/plans/${encodeURIComponent(planId)}/approve`, {});
+      if (res.ok) {
+        const verified = res.data?.verified !== false;
+        showToast(
+          verified
+            ? `Approved and applied ${planId} with verified GraphQL read-back`
+            : `Applied ${planId}, but read-back detected drift. Inspect Snapshots tab.`,
+          verified ? "ok" : "err"
+        );
         await refreshData();
+      } else {
+        handleWriteActionError(res, "Approval failed");
+        if (res.status === 403 || res.status === 409 || res.status === 502) {
+          await refreshData();
+        }
       }
+    } finally {
+      target.disabled = false;
     }
     return;
   }
@@ -1397,20 +1575,23 @@ async function handleActionClick(target) {
   if (action === "commit-plan") {
     const planId = target.dataset.planId;
     target.disabled = true;
-    const res = await apiRequest("POST", `/api/plans/${encodeURIComponent(planId)}/commit`, {});
-    if (res.ok) {
-      const verified = res.data?.verified !== false;
-      showToast(
-        verified
-          ? `Committed ${planId} and verified GraphQL read-back`
-          : `Committed ${planId}, but read-back detected drift. Inspect Snapshots tab.`,
-        verified ? "ok" : "err"
-      );
-      await refreshData();
-    } else {
+    try {
+      const res = await apiRequest("POST", `/api/plans/${encodeURIComponent(planId)}/commit`, {});
+      if (res.ok) {
+        const verified = res.data?.verified !== false;
+        showToast(
+          verified
+            ? `Committed ${planId} and verified GraphQL read-back`
+            : `Committed ${planId}, but read-back detected drift. Inspect Snapshots tab.`,
+          verified ? "ok" : "err"
+        );
+        await refreshData();
+      } else {
+        handleWriteActionError(res, "Commit blocked");
+        await refreshData();
+      }
+    } finally {
       target.disabled = false;
-      handleWriteActionError(res, "Commit blocked");
-      await refreshData();
     }
     return;
   }
@@ -1418,15 +1599,18 @@ async function handleActionClick(target) {
   if (action === "reject-plan") {
     const planId = target.dataset.planId;
     target.disabled = true;
-    const res = await apiRequest("POST", `/api/plans/${encodeURIComponent(planId)}/reject`, {
-      reason: "Rejected by merchant in Shopify Admin"
-    });
-    if (res.ok) {
-      showToast(`Rejected plan ${planId}`, "ok");
-      await refreshData();
-    } else {
+    try {
+      const res = await apiRequest("POST", `/api/plans/${encodeURIComponent(planId)}/reject`, {
+        reason: "Rejected by merchant in Shopify Admin"
+      });
+      if (res.ok) {
+        showToast(`Rejected plan ${planId}`, "ok");
+        await refreshData();
+      } else {
+        showToast(res.data?.error || "Reject failed", "err");
+      }
+    } finally {
       target.disabled = false;
-      showToast(res.data?.error || "Reject failed", "err");
     }
     return;
   }
@@ -1434,22 +1618,10 @@ async function handleActionClick(target) {
   if (action === "rollback-snapshot") {
     const snapshotId = target.dataset.snapshotId;
     target.disabled = true;
-    const res = await apiRequest("POST", `/api/snapshots/${encodeURIComponent(snapshotId)}/rollback`, {});
-    if (res.ok) {
-      const verified = res.data?.verified !== false;
-      showToast(
-        verified
-          ? `Rolled back ${snapshotId} and verified pre-write state restored`
-          : `Rollback executed for ${snapshotId}, but post-rollback verification found mismatches`,
-        verified ? "ok" : "warn"
-      );
-      await refreshData();
-    } else {
+    try {
+      await executeRollbackRequest(snapshotId, { force: false });
+    } finally {
       target.disabled = false;
-      handleWriteActionError(res, "Rollback failed");
-      if (res.status === 409) {
-        await refreshData();
-      }
     }
     return;
   }
@@ -1457,23 +1629,28 @@ async function handleActionClick(target) {
   if (action === "verify-receipt") {
     const receiptId = target.dataset.receiptId;
     const snapshotId = target.dataset.snapshotId;
-    const res = await apiRequest("POST", "/api/receipts/verify", { receiptId });
-    if (res.ok && res.data?.valid) {
-      const msg = `Valid Ed25519 signature (payloadHashMatches=${String(res.data.payloadHashMatches)}, signatureValid=${String(res.data.signatureValid)})`;
-      state.inlineVerifyResults[receiptId] = { valid: true, message: msg };
-      if (snapshotId) {
-        state.selectedSnapshotId = snapshotId;
+    target.disabled = true;
+    try {
+      const res = await apiRequest("POST", "/api/receipts/verify", { receiptId });
+      if (res.ok && res.data?.valid) {
+        const msg = `Valid Ed25519 signature (payloadHashMatches=${String(res.data.payloadHashMatches)}, signatureValid=${String(res.data.signatureValid)})`;
+        state.inlineVerifyResults[receiptId] = { valid: true, message: msg };
+        if (snapshotId) {
+          state.selectedSnapshotId = snapshotId;
+        }
+        renderSnapshots();
+        showToast(`Receipt ${receiptId} signature verified`, "ok");
+      } else {
+        const msg = `Invalid receipt signature: ${res.data?.reason || res.data?.error || "verification failed"}`;
+        state.inlineVerifyResults[receiptId] = { valid: false, message: msg };
+        if (snapshotId) {
+          state.selectedSnapshotId = snapshotId;
+        }
+        renderSnapshots();
+        showToast(msg, "err");
       }
-      renderSnapshots();
-      showToast(`Receipt ${receiptId} signature verified`, "ok");
-    } else {
-      const msg = `Invalid receipt signature: ${res.data?.reason || res.data?.error || "verification failed"}`;
-      state.inlineVerifyResults[receiptId] = { valid: false, message: msg };
-      if (snapshotId) {
-        state.selectedSnapshotId = snapshotId;
-      }
-      renderSnapshots();
-      showToast(msg, "err");
+    } finally {
+      target.disabled = false;
     }
     return;
   }
@@ -1493,24 +1670,31 @@ async function handleActionClick(target) {
   }
 
   if (action === "retry-billing") {
-    refreshData().then(() => {
+    target.disabled = true;
+    try {
+      await refreshData(false, { refreshBilling: true });
       if (!state.billingError) {
         showToast("Updated Shopify App Pricing status", "ok");
       }
-    });
+    } finally {
+      target.disabled = false;
+    }
     return;
   }
 
   if (action === "revoke-token") {
     const tokenId = target.dataset.tokenId;
     target.disabled = true;
-    const res = await apiRequest("DELETE", `/api/tokens/${encodeURIComponent(tokenId)}`);
-    if (res.ok) {
-      showToast("Revoked API token", "ok");
-      await refreshData();
-    } else {
+    try {
+      const res = await apiRequest("DELETE", `/api/tokens/${encodeURIComponent(tokenId)}`);
+      if (res.ok) {
+        showToast("Revoked API token", "ok");
+        await refreshData();
+      } else {
+        showToast(res.data?.error || "Failed to revoke token", "err");
+      }
+    } finally {
       target.disabled = false;
-      showToast(res.data?.error || "Failed to revoke token", "err");
     }
   }
 }
@@ -1531,6 +1715,24 @@ function bindEvents() {
 
   window.addEventListener("popstate", () => {
     switchTab(pathToTab(window.location.pathname, window.location.hash), { pushHistory: false });
+  });
+
+  document.addEventListener("shopify:navigate", (e) => {
+    const rawHref =
+      e?.target?.getAttribute?.("href") ||
+      e?.detail?.url ||
+      e?.detail?.href ||
+      window.location.pathname;
+    let navPath = window.location.pathname;
+    let navHash = window.location.hash;
+    try {
+      const parsed = new URL(String(rawHref), window.location.origin);
+      navPath = parsed.pathname;
+      navHash = parsed.hash;
+    } catch {
+      navPath = String(rawHref || "/");
+    }
+    switchTab(pathToTab(navPath, navHash));
   });
 
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
@@ -1684,13 +1886,34 @@ function bindEvents() {
 
     if (e.target.closest("[data-close-modal='true']")) {
       closeReceiptModal();
+      return;
+    }
+
+    if (e.target.closest("[data-close-rollback-modal='true']")) {
+      closeRollbackConflictModal();
     }
   });
 
   document.getElementById("btn-modal-close")?.addEventListener("click", closeReceiptModal);
+  document.getElementById("btn-rollback-modal-close")?.addEventListener("click", closeRollbackConflictModal);
+  document.getElementById("btn-rollback-modal-cancel")?.addEventListener("click", closeRollbackConflictModal);
+  document.getElementById("btn-rollback-modal-force")?.addEventListener("click", async (e) => {
+    const modalState = state.rollbackConflictModal;
+    if (!modalState?.snapshotId) {
+      return;
+    }
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      await executeRollbackRequest(modalState.snapshotId, { force: true });
+    } finally {
+      btn.disabled = false;
+    }
+  });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       closeReceiptModal();
+      closeRollbackConflictModal();
       closeSimulatePopover();
     }
   });

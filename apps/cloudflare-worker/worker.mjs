@@ -10,6 +10,7 @@ import {
   PLANS,
   buildCspHeader,
   buildPostAuthRedirectUrl,
+  deriveShopDomainFromHostParam,
   isValidShopDomain,
   verifyAppBridgeSessionToken,
   verifyShopifyOAuthHmac,
@@ -35,6 +36,9 @@ const SESSION_RETRY_HEADERS = Object.freeze({
 const PUBLIC_PAGE_HEADERS = Object.freeze({
   "Content-Type": "text/html; charset=utf-8",
   "Cache-Control": "public, max-age=300",
+  "X-Content-Type-Options": "nosniff",
+  "Content-Security-Policy":
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none';",
 });
 
 function escapeHtmlAttr(value) {
@@ -86,14 +90,18 @@ function parseCookies(cookieHeader) {
   return result;
 }
 
-function renderIndexHtml(shopParam, { shopifyApiKey, demoMode, demoShop }) {
+function renderIndexHtml(shopParam, hostParam, { shopifyApiKey, demoMode, demoShop }) {
   const appBridgeSnippet = shopifyApiKey
     ? `<meta name="shopify-api-key" content="${escapeHtmlAttr(shopifyApiKey)}" />\n  <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>\n  <script src="https://cdn.shopify.com/shopifycloud/polaris.js"></script>`
     : "";
 
+  const resolvedShopDomain = isValidShopDomain(shopParam)
+    ? shopParam.trim().toLowerCase()
+    : deriveShopDomainFromHostParam(hostParam) || (demoMode ? demoShop : "");
+
   const bootData = {
     demoMode,
-    shopDomain: isValidShopDomain(shopParam) ? shopParam.toLowerCase() : demoShop,
+    shopDomain: resolvedShopDomain,
     apiKeyPresent: Boolean(shopifyApiKey),
     apiVersion: SHOPIFY_API_VERSION,
     scopes: REQUIRED_SCOPES,
@@ -180,7 +188,96 @@ function isAdapterOperationRoute(method, pathname) {
   );
 }
 
+function isShopifyGraphQLRoute(method, pathname) {
+  if (method === "GET" && pathname === "/api/billing") {
+    return true;
+  }
+  return isAdapterOperationRoute(method, pathname);
+}
+
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
+const TOKEN_REFRESH_LOCK_TTL_MS = 30 * 1000;
+const WEBHOOK_UNUSED_SIGNING_KEYS = Object.freeze({
+  publicKeyPem: "",
+  privateKeyPem: "",
+  keyId: "webhook_unused",
+});
+
+async function sleepMs(ms) {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function refreshShopTokenWithLock({ d1Store, session, shopDomain, config, overrides }) {
+  const lockKey = `token_refresh:${shopDomain}`;
+  const backoffMs = [100, 150, 250, 350, 500, 650];
+
+  let lock = await d1Store.acquireLock(lockKey, TOKEN_REFRESH_LOCK_TTL_MS);
+  for (let attempt = 0; !lock.acquired && attempt < backoffMs.length; attempt += 1) {
+    await sleepMs(backoffMs[attempt]);
+    const freshWhileWaiting = await d1Store.getShop(shopDomain);
+    if (isShopTokenUsable(freshWhileWaiting)) {
+      session.syncShopCache(freshWhileWaiting);
+      return { refreshed: true, reused: true, shop: freshWhileWaiting };
+    }
+    lock = await d1Store.acquireLock(lockKey, TOKEN_REFRESH_LOCK_TTL_MS);
+  }
+
+  if (!lock.acquired) {
+    const freshAfterWait = await d1Store.getShop(shopDomain);
+    if (isShopTokenUsable(freshAfterWait)) {
+      session.syncShopCache(freshAfterWait);
+      return { refreshed: true, reused: true, shop: freshAfterWait };
+    }
+    const err = new Error("Shopify offline token refresh is already in progress");
+    err.statusCode = 503;
+    throw err;
+  }
+
+  try {
+    const freshShop = await d1Store.getShop(shopDomain);
+    if (isShopTokenUsable(freshShop)) {
+      session.syncShopCache(freshShop);
+      return { refreshed: true, reused: true, shop: freshShop };
+    }
+    if (!freshShop?.refreshToken) {
+      return { refreshed: false, shop: freshShop };
+    }
+
+    const refreshed =
+      typeof overrides.tokenRefreshImpl === "function"
+        ? await overrides.tokenRefreshImpl({
+            shopDomain,
+            refreshToken: freshShop.refreshToken,
+            apiKey: config.shopifyApiKey,
+            apiSecret: config.shopifyApiSecret,
+          })
+        : await refreshShopifyOfflineToken({
+            shopDomain,
+            refreshToken: freshShop.refreshToken,
+            apiKey: config.shopifyApiKey,
+            apiSecret: config.shopifyApiSecret,
+            fetchImpl: overrides.fetchImpl || globalThis.fetch,
+          });
+
+    const meta = computeTokenTimestamps(refreshed);
+    const updatedShop = await d1Store.upsertShop({
+      shopDomain,
+      accessToken: refreshed.access_token,
+      expiresAt: meta.expiresAt,
+      refreshToken: meta.refreshToken || freshShop.refreshToken,
+      refreshTokenExpiresAt: meta.refreshTokenExpiresAt || freshShop.refreshTokenExpiresAt,
+      scope: refreshed.scope || freshShop.scope || REQUIRED_SCOPES.join(","),
+    });
+    session.syncShopCache(updatedShop);
+    return { refreshed: true, reused: false, shop: updatedShop };
+  } finally {
+    try {
+      await d1Store.releaseLock(lockKey, lock.ownerId);
+    } catch (releaseErr) {
+      console.error(`[shopfoil-worker] failed to release lock ${lockKey}:`, releaseErr);
+    }
+  }
+}
 
 function computeTokenTimestamps(tokenData, nowMs = Date.now()) {
   const expiresIn = Number(tokenData?.expires_in);
@@ -439,8 +536,9 @@ export function createWorkerHandler(overrides = {}) {
         const method = (request.method || "GET").toUpperCase();
         const pathname = url.pathname;
         const shopParam = url.searchParams.get("shop") || "";
+        const hostParam = url.searchParams.get("host") || "";
         const config = resolveRuntimeConfig(env, url);
-        const cspHeader = buildCspHeader(shopParam, url.searchParams.get("host") || "");
+        const cspHeader = buildCspHeader(shopParam, hostParam);
 
         // 0. Public compliance & support HTML pages (unauthenticated, no D1 required)
         if (method === "GET" && pathname === "/privacy") {
@@ -466,7 +564,7 @@ export function createWorkerHandler(overrides = {}) {
 
         // 1. Embedded Polaris v13 UI static assets (no fs.readFileSync at edge)
         if (method === "GET" && APP_UI_PATHS.has(pathname)) {
-          const html = renderIndexHtml(shopParam, config);
+          const html = renderIndexHtml(shopParam, hostParam, config);
           return new Response(html, {
             status: 200,
             headers: {
@@ -513,7 +611,7 @@ export function createWorkerHandler(overrides = {}) {
           });
         }
 
-        // 3. Require D1 binding for stateful routes
+        // 3. Require D1 binding and live-mode encryption key for stateful routes
         if (!env?.SHOPFOIL_DB) {
           return jsonResponse(500, {
             ok: false,
@@ -521,8 +619,19 @@ export function createWorkerHandler(overrides = {}) {
           });
         }
 
+        const isWebhookRoute = pathname.startsWith("/webhooks/");
+        const encryptionKey = String(env?.SHOPFOIL_ENCRYPTION_KEY || "").trim();
+        const allowUnencryptedTests =
+          String(env?.SHOPFOIL_ALLOW_UNENCRYPTED_TESTS || "").toLowerCase() === "true";
+        if (!config.demoMode && !isWebhookRoute && !allowUnencryptedTests && encryptionKey.length < 32) {
+          return jsonResponse(500, {
+            ok: false,
+            error: "SHOPFOIL_ENCRYPTION_KEY must be configured with at least 32 characters in live mode",
+          });
+        }
+
         const d1Store = createD1Store(env.SHOPFOIL_DB, {
-          encryptionKey: String(env?.SHOPFOIL_ENCRYPTION_KEY || "").trim(),
+          encryptionKey,
         });
 
         // 4. Durable D1 OAuth install + callback routes
@@ -544,7 +653,7 @@ export function createWorkerHandler(overrides = {}) {
         }
 
         // 5b. Pre-auth Shopify webhook HMAC verification BEFORE any D1 query or hydration
-        if (pathname.startsWith("/webhooks/")) {
+        if (isWebhookRoute) {
           const hmacHeader = request.headers.get("x-shopify-hmac-sha256") || "";
           if (!verifyShopifyWebhookHmac(rawBodyBuffer, hmacHeader, config.shopifyApiSecret)) {
             return jsonResponse(401, {
@@ -561,10 +670,11 @@ export function createWorkerHandler(overrides = {}) {
         let jwtFailureReason = null;
 
         const bearerToken = extractBearerToken(request);
-        if (pathname.startsWith("/webhooks/")) {
+        if (isWebhookRoute) {
           targetShopDomain = extractWebhookShopDomain(request, rawBodyBuffer);
         } else if (bearerToken) {
-          const resolvedToken = await d1Store.resolveApiToken(bearerToken);
+          const looksLikeJwt = bearerToken.split(".").length === 3;
+          const resolvedToken = looksLikeJwt ? null : await d1Store.resolveApiToken(bearerToken);
           if (resolvedToken?.shopDomain) {
             targetShopDomain = resolvedToken.shopDomain;
             resolvedAuthType = "api_token";
@@ -598,14 +708,22 @@ export function createWorkerHandler(overrides = {}) {
         }
 
         // 7. Hydrate request-scoped synchronous store mirror + durable signing keys
-        const [signingKeys, session] = await Promise.all([
-          d1Store.getOrCreateSigningKeys(generateSigningKeyPair),
-          d1Store.hydrateShopCache(targetShopDomain),
-        ]);
+        let signingKeys;
+        let session;
+        if (isWebhookRoute) {
+          signingKeys = WEBHOOK_UNUSED_SIGNING_KEYS;
+          session = await d1Store.hydrateShopCache(targetShopDomain, { skipSecretDecrypt: true });
+        } else {
+          [signingKeys, session] = await Promise.all([
+            d1Store.getOrCreateSigningKeys(generateSigningKeyPair),
+            d1Store.hydrateShopCache(targetShopDomain),
+          ]);
+        }
 
         // 8. Live Shopify Expiring Offline Token Refresh + Managed Install Token Exchange (RFC 8693)
         if (
           !config.demoMode &&
+          !isWebhookRoute &&
           resolvedAuthType &&
           targetShopDomain &&
           config.shopifyApiKey &&
@@ -614,40 +732,32 @@ export function createWorkerHandler(overrides = {}) {
           const existingShop = session.store.getShop(targetShopDomain);
           const tokenUsable = isShopTokenUsable(existingShop);
           const isExplicitExchange = method === "POST" && pathname === "/auth/token-exchange";
+          const isGraphQLRoute = isShopifyGraphQLRoute(method, pathname);
 
-          if (!tokenUsable && existingShop?.refreshToken && !isExplicitExchange && pathname.startsWith("/api/")) {
+          if (!tokenUsable && existingShop?.refreshToken && !isExplicitExchange && isGraphQLRoute) {
             try {
-              const refreshed = await refreshShopifyOfflineToken({
+              await refreshShopTokenWithLock({
+                d1Store,
+                session,
                 shopDomain: targetShopDomain,
-                refreshToken: existingShop.refreshToken,
-                apiKey: config.shopifyApiKey,
-                apiSecret: config.shopifyApiSecret,
-                fetchImpl: overrides.fetchImpl || globalThis.fetch,
-              });
-              const meta = computeTokenTimestamps(refreshed);
-              session.store.upsertShop({
-                ...existingShop,
-                shopDomain: targetShopDomain,
-                accessToken: refreshed.access_token,
-                expiresAt: meta.expiresAt,
-                refreshToken: meta.refreshToken || existingShop.refreshToken,
-                refreshTokenExpiresAt: meta.refreshTokenExpiresAt || existingShop.refreshTokenExpiresAt,
-                scope: refreshed.scope || existingShop.scope || REQUIRED_SCOPES.join(","),
+                config,
+                overrides,
               });
             } catch (refreshErr) {
               if (resolvedAuthType !== "session_token") {
                 throw refreshErr;
               }
-              // Fall through to session-token re-exchange below
+              // Fall through to session-token re-exchange below to self-heal
             }
           }
 
           const currentShop = session.store.getShop(targetShopDomain);
           const currentUsable = isShopTokenUsable(currentShop);
           if (resolvedAuthType === "session_token" && sessionJwtToken) {
+            const missingToken = !currentShop?.accessToken;
             const needsExchange =
-              !currentUsable &&
-              (isExplicitExchange || pathname.startsWith("/api/") || isAdapterOperationRoute(method, pathname));
+              (!currentUsable && (isExplicitExchange || isGraphQLRoute)) ||
+              (missingToken && pathname.startsWith("/api/"));
 
             if (needsExchange) {
               const tokenData =
@@ -667,7 +777,7 @@ export function createWorkerHandler(overrides = {}) {
                     });
 
               const meta = computeTokenTimestamps(tokenData);
-              session.store.upsertShop({
+              const updatedShop = await d1Store.upsertShop({
                 shopDomain: targetShopDomain,
                 accessToken: tokenData.access_token,
                 expiresAt: meta.expiresAt,
@@ -677,9 +787,9 @@ export function createWorkerHandler(overrides = {}) {
                 installedAt: currentShop?.installedAt || new Date().toISOString(),
                 installMethod: "managed_token_exchange",
               });
+              session.syncShopCache(updatedShop);
 
               if (isExplicitExchange) {
-                await session.flush();
                 return jsonResponse(200, {
                   ok: true,
                   shopDomain: targetShopDomain,
@@ -832,11 +942,14 @@ export function createWorkerHandler(overrides = {}) {
             ? err.statusCode
             : 500;
         const extraHeaders = err?.retrySession ? SESSION_RETRY_HEADERS : {};
+        if (status >= 500) {
+          console.error("[shopfoil-worker-500]", err);
+        }
         return jsonResponse(
           status,
           {
             ok: false,
-            error: err?.message || "Internal worker error",
+            error: status === 500 ? "Internal server error" : err?.message || "Request failed",
           },
           extraHeaders,
         );

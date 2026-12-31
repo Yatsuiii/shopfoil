@@ -677,6 +677,7 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
       });
 
       // (a) Brand-new shop with ONLY a valid App Bridge HS256 JWT (no prior /auth/callback)
+      // GET /api/overview is local-only and must NOT trigger lazy token exchange.
       const overviewRes = await fetch(`${startedManaged.url}/api/overview`, {
         headers: { Authorization: `Bearer ${freshJwt}` }
       });
@@ -685,6 +686,14 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
       assert.equal(overview.ok, true);
       assert.equal(overview.mode, "live");
       assert.equal(overview.shopDomain, freshShop);
+      assert.equal(tokenExchangeCalls.length, 0, "Local GET /api/overview must not trigger token exchange");
+
+      // (b) Live GET /api/billing triggers Managed Install Token Exchange, persists offline token, and queries GraphQL 2026-10
+      const billingRes = await fetch(`${startedManaged.url}/api/billing`, {
+        headers: { Authorization: `Bearer ${freshJwt}` }
+      });
+      assert.equal(billingRes.status, 200);
+      const billing = await billingRes.json();
 
       assert.equal(tokenExchangeCalls.length, 1);
       assert.equal(
@@ -708,13 +717,11 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
       assert.equal(persistedShop.scope, REQUIRED_SCOPES.join(","));
       assert.ok(typeof persistedShop.installedAt === "string" && persistedShop.installedAt.length > 0);
 
-      // (b) Live GET /api/billing reuses persisted offline token and queries GraphQL 2026-10
-      const billingRes = await fetch(`${startedManaged.url}/api/billing`, {
+      // Subsequent GET /api/billing reuses persisted offline token without re-exchanging
+      const billingRes2 = await fetch(`${startedManaged.url}/api/billing`, {
         headers: { Authorization: `Bearer ${freshJwt}` }
       });
-      assert.equal(billingRes.status, 200);
-      const billing = await billingRes.json();
-
+      assert.equal(billingRes2.status, 200);
       assert.equal(tokenExchangeCalls.length, 1, "Subsequent requests must reuse persisted offline token");
       assert.equal(billing.ok, true);
       assert.equal(billing.mode, "live");

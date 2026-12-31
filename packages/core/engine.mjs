@@ -58,6 +58,21 @@ function normalizePath(rawPath) {
   return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
 }
 
+function timestampsEqual(a, b) {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
+    return false;
+  }
+  const ta = Date.parse(String(a));
+  const tb = Date.parse(String(b));
+  if (Number.isFinite(ta) && Number.isFinite(tb)) {
+    return Math.floor(ta / 1000) === Math.floor(tb / 1000);
+  }
+  return String(a) === String(b);
+}
+
 function parseMetafieldChangeParts(change) {
   const namespace =
     change.meta?.namespace ??
@@ -126,18 +141,22 @@ function checkPreCommitCas(changes, snapshotEntities) {
   if (!Array.isArray(changes) || changes.length === 0) {
     return mismatches;
   }
-  if (!Array.isArray(snapshotEntities) || snapshotEntities.length === 0) {
-    return mismatches;
-  }
+  const entities = Array.isArray(snapshotEntities) ? snapshotEntities : [];
 
   for (const change of changes) {
-    const entity = findMatchingSnapshotEntity(snapshotEntities, change);
+    const entity = findMatchingSnapshotEntity(entities, change);
     if (!entity) {
-      if (change.before !== null && change.before !== undefined) {
+      if (
+        change.before !== null &&
+        change.before !== undefined ||
+        change.entityType === "variant" ||
+        change.entityType === "product" ||
+        change.entityType === "page"
+      ) {
         mismatches.push({
           entityId: change.entityId,
           field: change.field,
-          expected: change.before,
+          expected: change.before ?? null,
           actual: null,
         });
       }
@@ -145,6 +164,15 @@ function checkPreCommitCas(changes, snapshotEntities) {
     }
 
     if (change.entityType === "variant") {
+      if (entity.existed === false || !entity.before) {
+        mismatches.push({
+          entityId: change.entityId,
+          field: change.field,
+          expected: change.before,
+          actual: null,
+        });
+        continue;
+      }
       const liveVal =
         change.field === "priceCents"
           ? entity.before?.priceCents
@@ -160,6 +188,15 @@ function checkPreCommitCas(changes, snapshotEntities) {
         });
       }
     } else if (change.entityType === "product") {
+      if (entity.existed === false || !entity.before) {
+        mismatches.push({
+          entityId: change.entityId,
+          field: change.field,
+          expected: change.before,
+          actual: null,
+        });
+        continue;
+      }
       const liveVal = entity.before?.[change.field];
       const equal =
         change.field === "tags"
@@ -174,6 +211,15 @@ function checkPreCommitCas(changes, snapshotEntities) {
         });
       }
     } else if (change.entityType === "metafield") {
+      if (entity.parentExisted === false) {
+        mismatches.push({
+          entityId: change.entityId,
+          field: "parentId",
+          expected: change.parentId ?? null,
+          actual: null,
+        });
+        continue;
+      }
       const liveVal = entity.existed ? (entity.before?.value ?? null) : null;
       if (liveVal !== change.before) {
         mismatches.push({
@@ -181,6 +227,19 @@ function checkPreCommitCas(changes, snapshotEntities) {
           field: change.field,
           expected: change.before,
           actual: liveVal,
+        });
+      }
+      if (
+        entity.existed &&
+        change.meta?.beforeType !== undefined &&
+        change.meta.beforeType !== null &&
+        entity.before?.type !== change.meta.beforeType
+      ) {
+        mismatches.push({
+          entityId: change.entityId,
+          field: `${change.field}:type`,
+          expected: change.meta.beforeType,
+          actual: entity.before?.type ?? null,
         });
       }
     } else if (change.entityType === "discount") {
@@ -215,6 +274,18 @@ function checkPreCommitCas(changes, snapshotEntities) {
           });
         }
         if (
+          change.meta?.beforeCode !== undefined &&
+          entity.existed &&
+          entity.before?.code !== change.meta.beforeCode
+        ) {
+          mismatches.push({
+            entityId: change.entityId,
+            field: "code",
+            expected: change.meta.beforeCode,
+            actual: entity.before?.code ?? null,
+          });
+        }
+        if (
           change.meta?.beforeTitle !== undefined &&
           entity.existed &&
           entity.before?.title !== change.meta.beforeTitle
@@ -238,8 +309,41 @@ function checkPreCommitCas(changes, snapshotEntities) {
             actual: entity.before?.status ?? null,
           });
         }
+        if (
+          change.meta?.beforeStartsAt !== undefined &&
+          entity.existed &&
+          !timestampsEqual(entity.before?.startsAt ?? null, change.meta.beforeStartsAt)
+        ) {
+          mismatches.push({
+            entityId: change.entityId,
+            field: "startsAt",
+            expected: change.meta.beforeStartsAt,
+            actual: entity.before?.startsAt ?? null,
+          });
+        }
+        if (
+          change.meta?.beforeEndsAt !== undefined &&
+          entity.existed &&
+          !timestampsEqual(entity.before?.endsAt ?? null, change.meta.beforeEndsAt)
+        ) {
+          mismatches.push({
+            entityId: change.entityId,
+            field: "endsAt",
+            expected: change.meta.beforeEndsAt,
+            actual: entity.before?.endsAt ?? null,
+          });
+        }
       }
     } else if (change.entityType === "page") {
+      if (entity.existed === false || !entity.before) {
+        mismatches.push({
+          entityId: change.entityId,
+          field: change.field,
+          expected: change.before,
+          actual: null,
+        });
+        continue;
+      }
       const liveVal = entity.before?.[change.field];
       if (liveVal !== change.before) {
         mismatches.push({
@@ -274,6 +378,18 @@ function checkPreCommitCas(changes, snapshotEntities) {
             field: change.field,
             expected: change.before,
             actual: liveTarget,
+          });
+        }
+        if (
+          change.meta?.beforePath !== undefined &&
+          entity.existed &&
+          normalizePath(entity.before?.path) !== normalizePath(change.meta.beforePath)
+        ) {
+          mismatches.push({
+            entityId: change.entityId,
+            field: "path",
+            expected: normalizePath(change.meta.beforePath),
+            actual: entity.before?.path ? normalizePath(entity.before.path) : null,
           });
         }
       }
@@ -387,33 +503,467 @@ function enrichSnapshotWithMutatedMetadata(snapshotEntities, changes) {
   };
 }
 
-function buildCommittedAfter(changes, verificationMismatches = []) {
-  const mismatchMap = new Map();
-  for (const m of verificationMismatches) {
-    if (m && m.entityId && m.field) {
-      mismatchMap.set(`${m.entityId}::${m.field}`, m.actual);
+function collectResolvedIdMaps(applyResult = null, readbackRecords = null) {
+  const discountIdByCode = new Map();
+  const discountCreateFailedCodes = new Set();
+  const redirectIdByPath = new Map();
+  const redirectCreateFailedPaths = new Set();
+  const metafieldIdByKey = new Map();
+
+  const mutationLog = Array.isArray(applyResult?.mutationLog) ? applyResult.mutationLog : [];
+  for (const entry of mutationLog) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    if (entry.mutation === "discountCodeBasicCreate" && entry.code) {
+      const codeKey = String(entry.code).trim().toLowerCase();
+      if (entry.createdId) {
+        discountIdByCode.set(codeKey, entry.createdId);
+      } else if (entry.userErrorCount > 0) {
+        discountCreateFailedCodes.add(codeKey);
+      }
+    }
+    if (entry.mutation === "urlRedirectCreate" && entry.path) {
+      const pathKey = normalizePath(entry.path);
+      if (entry.createdId) {
+        redirectIdByPath.set(pathKey, entry.createdId);
+      } else if (entry.userErrorCount > 0) {
+        redirectCreateFailedPaths.add(pathKey);
+      }
     }
   }
-  return changes.map((change) => {
-    const key = `${change.entityId}::${change.field}`;
-    if (mismatchMap.has(key)) {
-      return {
-        ...change,
-        after: mismatchMap.get(key),
-      };
+
+  const records = Array.isArray(readbackRecords) ? readbackRecords : [];
+  for (const rec of records) {
+    if (!rec || typeof rec !== "object") {
+      continue;
     }
-    return { ...change };
+    if (
+      rec.entityType === "discount" &&
+      rec.code &&
+      rec.entityId &&
+      !String(rec.entityId).startsWith("discount:new:")
+    ) {
+      discountIdByCode.set(String(rec.code).trim().toLowerCase(), rec.entityId);
+    }
+    if (
+      rec.entityType === "redirect" &&
+      rec.path &&
+      rec.entityId &&
+      !String(rec.entityId).startsWith("redirect:new:")
+    ) {
+      redirectIdByPath.set(normalizePath(rec.path), rec.entityId);
+    }
+    if (
+      rec.entityType === "metafield" &&
+      rec.resolvedEntityId &&
+      rec.parentId &&
+      rec.namespace &&
+      rec.key
+    ) {
+      metafieldIdByKey.set(`${rec.parentId}:${rec.namespace}.${rec.key}`, rec.resolvedEntityId);
+    }
+  }
+
+  return {
+    discountIdByCode,
+    discountCreateFailedCodes,
+    redirectIdByPath,
+    redirectCreateFailedPaths,
+    metafieldIdByKey,
+  };
+}
+
+function resolveSnapshotEntityIds(entities, applyResult = null, readbackRecords = null) {
+  if (!Array.isArray(entities) || entities.length === 0) {
+    return [];
+  }
+  const { discountIdByCode, redirectIdByPath, metafieldIdByKey } = collectResolvedIdMaps(
+    applyResult,
+    readbackRecords,
+  );
+
+  return entities.map((entity) => {
+    if (
+      entity.entityType === "discount" &&
+      String(entity.entityId).startsWith("discount:new:") &&
+      entity.code
+    ) {
+      const resolved = discountIdByCode.get(String(entity.code).trim().toLowerCase());
+      if (resolved) {
+        return { ...entity, entityId: resolved };
+      }
+    }
+    if (
+      entity.entityType === "redirect" &&
+      String(entity.entityId).startsWith("redirect:new:") &&
+      entity.path
+    ) {
+      const resolved = redirectIdByPath.get(normalizePath(entity.path));
+      if (resolved) {
+        return { ...entity, entityId: resolved };
+      }
+    }
+    if (
+      entity.entityType === "metafield" &&
+      String(entity.entityId).startsWith("metafield:") &&
+      entity.parentId &&
+      entity.namespace &&
+      entity.key
+    ) {
+      const resolved = metafieldIdByKey.get(`${entity.parentId}:${entity.namespace}.${entity.key}`);
+      if (resolved) {
+        return { ...entity, entityId: resolved };
+      }
+    }
+    return entity;
   });
 }
 
-function valueMatchesSnapshotBefore(snapshot, mismatch) {
+function findMatchingReadbackRecord(readbackRecords, change, resolvedId) {
+  if (!Array.isArray(readbackRecords) || readbackRecords.length === 0) {
+    return null;
+  }
+  if (change.entityType === "discount") {
+    const codeLower = change.meta?.code ? String(change.meta.code).trim().toLowerCase() : null;
+    return (
+      readbackRecords.find(
+        (r) =>
+          r.entityType === "discount" &&
+          r.field === change.field &&
+          (r.entityId === resolvedId ||
+            r.entityId === change.entityId ||
+            (codeLower && r.code && String(r.code).trim().toLowerCase() === codeLower)),
+      ) ?? null
+    );
+  }
+  if (change.entityType === "redirect") {
+    const normPath = change.meta?.path ? normalizePath(change.meta.path) : null;
+    return (
+      readbackRecords.find(
+        (r) =>
+          r.entityType === "redirect" &&
+          (r.entityId === resolvedId ||
+            r.entityId === change.entityId ||
+            (normPath && r.path && normalizePath(r.path) === normPath)),
+      ) ?? null
+    );
+  }
+  if (change.entityType === "metafield") {
+    const { namespace, key } = parseMetafieldChangeParts(change);
+    return (
+      readbackRecords.find(
+        (r) =>
+          r.entityType === "metafield" &&
+          r.field === change.field &&
+          (r.entityId === change.entityId ||
+            (r.parentId === change.parentId && r.namespace === namespace && r.key === key)),
+      ) ?? null
+    );
+  }
+  return (
+    readbackRecords.find(
+      (r) =>
+        r.entityType === change.entityType &&
+        r.field === change.field &&
+        (r.entityId === resolvedId || r.entityId === change.entityId),
+    ) ?? null
+  );
+}
+
+function buildCommittedAfter(
+  changes,
+  verificationMismatches = [],
+  applyResult = null,
+  readbackRecords = null,
+) {
+  const {
+    discountIdByCode,
+    discountCreateFailedCodes,
+    redirectIdByPath,
+    redirectCreateFailedPaths,
+    metafieldIdByKey,
+  } = collectResolvedIdMaps(applyResult, readbackRecords);
+
+  const mismatchesByEntity = new Map();
+  for (const m of verificationMismatches) {
+    if (m && m.entityId && m.field) {
+      if (!mismatchesByEntity.has(m.entityId)) {
+        mismatchesByEntity.set(m.entityId, new Map());
+      }
+      mismatchesByEntity.get(m.entityId).set(m.field, m.actual);
+    }
+  }
+
+  return changes.map((change) => {
+    const next = {
+      ...change,
+      ...(change.meta ? { meta: { ...change.meta } } : {}),
+    };
+
+    // Resolve real GID for newly created entities.
+    let resolvedId = change.entityId;
+    if (change.entityType === "discount" && change.meta?.code) {
+      const codeKey = String(change.meta.code).trim().toLowerCase();
+      if (discountIdByCode.has(codeKey)) {
+        resolvedId = discountIdByCode.get(codeKey);
+      }
+    } else if (change.entityType === "redirect" && change.meta?.path) {
+      const pathKey = normalizePath(change.meta.path);
+      if (redirectIdByPath.has(pathKey)) {
+        resolvedId = redirectIdByPath.get(pathKey);
+      }
+    } else if (change.entityType === "metafield") {
+      const { namespace, key } = parseMetafieldChangeParts(change);
+      const mfKey = `${change.parentId}:${namespace}.${key}`;
+      if (metafieldIdByKey.has(mfKey)) {
+        resolvedId = metafieldIdByKey.get(mfKey);
+      }
+    }
+
+    const rec = findMatchingReadbackRecord(readbackRecords, change, resolvedId);
+    if (
+      rec?.entityId &&
+      !String(rec.entityId).startsWith("discount:new:") &&
+      !String(rec.entityId).startsWith("redirect:new:")
+    ) {
+      resolvedId = rec.entityId;
+    }
+    next.entityId = resolvedId;
+
+    const entityMismatches = new Map();
+    if (mismatchesByEntity.has(change.entityId)) {
+      for (const [f, v] of mismatchesByEntity.get(change.entityId).entries()) {
+        entityMismatches.set(f, v);
+      }
+    }
+    if (resolvedId !== change.entityId && mismatchesByEntity.has(resolvedId)) {
+      for (const [f, v] of mismatchesByEntity.get(resolvedId).entries()) {
+        entityMismatches.set(f, v);
+      }
+    }
+
+    // Apply read-back actual values first, then overlay any explicit mismatch values.
+    if (rec && Object.prototype.hasOwnProperty.call(rec, "actual")) {
+      if (change.entityType === "redirect" && change.after === "DELETE") {
+        next.after = rec.actual === "DELETED" ? "DELETE" : rec.actual;
+      } else {
+        next.after = rec.actual;
+      }
+    }
+    if (entityMismatches.has(change.field)) {
+      next.after = entityMismatches.get(change.field);
+    }
+
+    if (change.entityType === "discount") {
+      const origAction = change.meta?.action ?? (change.before === null ? "create" : "update");
+      const codeKey = change.meta?.code ? String(change.meta.code).trim().toLowerCase() : null;
+      const meta = { ...(next.meta ?? {}) };
+      if (rec) {
+        if (rec.title !== undefined && rec.title !== null) meta.title = rec.title;
+        if (rec.status !== undefined && rec.status !== null) meta.status = rec.status;
+        if (rec.startsAt !== undefined) meta.startsAt = rec.startsAt;
+        if (rec.endsAt !== undefined) meta.endsAt = rec.endsAt;
+      }
+      if (entityMismatches.has("title")) meta.title = entityMismatches.get("title");
+      if (entityMismatches.has("status")) meta.status = entityMismatches.get("status");
+      if (entityMismatches.has("startsAt")) meta.startsAt = entityMismatches.get("startsAt");
+      if (entityMismatches.has("endsAt")) meta.endsAt = entityMismatches.get("endsAt");
+
+      const createFailed =
+        origAction === "create" &&
+        (next.after === null ||
+          (rec && rec.actual === null && rec.status === null) ||
+          (codeKey &&
+            discountCreateFailedCodes.has(codeKey) &&
+            !discountIdByCode.has(codeKey) &&
+            (!rec || rec.actual === null)));
+
+      if (createFailed) {
+        next.existed = false;
+        next.action = "create_failed";
+        next.after = null;
+        meta.action = "create_failed";
+        meta.existed = false;
+        delete meta.status;
+      } else {
+        next.existed = next.after !== null || (rec?.status !== null && rec?.status !== undefined);
+        meta.existed = next.existed;
+      }
+      next.meta = meta;
+    } else if (change.entityType === "redirect") {
+      const origAction =
+        change.meta?.action ??
+        (change.after === "DELETE"
+          ? "delete"
+          : change.before === null
+            ? "create"
+            : "update");
+      const pathKey = change.meta?.path ? normalizePath(change.meta.path) : null;
+      const meta = { ...(next.meta ?? {}) };
+      if (rec?.path) {
+        meta.path = rec.path;
+      }
+      if (entityMismatches.has("path") && entityMismatches.get("path") !== null) {
+        meta.path = entityMismatches.get("path");
+      }
+
+      const createFailed =
+        origAction === "create" &&
+        (next.after === null ||
+          (pathKey &&
+            redirectCreateFailedPaths.has(pathKey) &&
+            !redirectIdByPath.has(pathKey) &&
+            (!rec || rec.actual === null)));
+
+      if (createFailed) {
+        next.existed = false;
+        next.action = "create_failed";
+        next.after = null;
+        meta.action = "create_failed";
+        meta.existed = false;
+      } else if (origAction === "delete") {
+        const deleted = next.after === "DELETE" || next.after === "DELETED";
+        next.existed = !deleted;
+        if (deleted) {
+          next.after = "DELETE";
+        }
+        meta.existed = next.existed;
+      } else {
+        next.existed = next.after !== null;
+        meta.existed = next.existed;
+      }
+      next.meta = meta;
+    } else if (change.entityType === "metafield") {
+      const meta = { ...(next.meta ?? {}) };
+      if (rec?.type !== undefined && rec.type !== null) {
+        meta.type = rec.type;
+      }
+      const typeField = `${change.field}:type`;
+      if (entityMismatches.has(typeField)) {
+        meta.type = entityMismatches.get(typeField);
+      }
+      if (change.before === null && next.after === null) {
+        next.existed = false;
+        next.action = "create_failed";
+        meta.action = "create_failed";
+        meta.existed = false;
+      } else {
+        next.existed = next.after !== null;
+        meta.existed = next.existed;
+      }
+      next.meta = meta;
+    }
+
+    return next;
+  });
+}
+
+function findSnapshotEntityForMismatch(snapshot, mismatch) {
   const entities = Array.isArray(snapshot?.entities) ? snapshot.entities : [];
-  const entity = entities.find((e) => e.entityId === mismatch.entityId);
+  const direct = entities.find((e) => e.entityId === mismatch.entityId);
+  if (direct) {
+    return direct;
+  }
+
+  const committedList = Array.isArray(snapshot?.committedAfter) ? snapshot.committedAfter : [];
+  const changesList = Array.isArray(snapshot?.changes) ? snapshot.changes : [];
+  const refChange =
+    committedList.find((c) => c.entityId === mismatch.entityId) ??
+    changesList.find((c) => c.entityId === mismatch.entityId) ??
+    null;
+
+  if (refChange?.entityType === "discount" || mismatch.code) {
+    const code = refChange?.meta?.code ?? mismatch.code ?? null;
+    if (code) {
+      const codeLower = String(code).trim().toLowerCase();
+      const byCode = entities.find(
+        (e) =>
+          e.entityType === "discount" &&
+          ((e.code && String(e.code).trim().toLowerCase() === codeLower) ||
+            (e.before?.code && String(e.before.code).trim().toLowerCase() === codeLower)),
+      );
+      if (byCode) {
+        return byCode;
+      }
+    }
+  }
+
+  if (refChange?.entityType === "redirect" || mismatch.path) {
+    const pathVal = refChange?.meta?.path ?? mismatch.path ?? null;
+    if (pathVal) {
+      const normPath = normalizePath(pathVal);
+      const byPath = entities.find(
+        (e) =>
+          e.entityType === "redirect" &&
+          ((e.path && normalizePath(e.path) === normPath) ||
+            (e.before?.path && normalizePath(e.before.path) === normPath)),
+      );
+      if (byPath) {
+        return byPath;
+      }
+    }
+  }
+
+  if (typeof mismatch.field === "string" && mismatch.field.startsWith("metafield:")) {
+    const rawField = mismatch.field.endsWith(":type")
+      ? mismatch.field.slice(0, -":type".length)
+      : mismatch.field;
+    const parts = rawField.slice("metafield:".length).split(".");
+    const namespace = parts[0];
+    const key = parts.slice(1).join(".");
+    const byMf = entities.find(
+      (e) =>
+        e.entityType === "metafield" &&
+        e.namespace === namespace &&
+        e.key === key &&
+        (!refChange?.parentId || e.parentId === refChange.parentId),
+    );
+    if (byMf) {
+      return byMf;
+    }
+  }
+
+  // Fallback for single-entity discount/redirect snapshots when GID was not yet persisted on entity.
+  if (
+    typeof mismatch.entityId === "string" &&
+    mismatch.entityId.includes("DiscountCodeNode")
+  ) {
+    const newDiscounts = entities.filter(
+      (e) => e.entityType === "discount" && String(e.entityId).startsWith("discount:new:"),
+    );
+    if (newDiscounts.length === 1) {
+      return newDiscounts[0];
+    }
+  }
+  if (
+    typeof mismatch.entityId === "string" &&
+    mismatch.entityId.includes("UrlRedirect")
+  ) {
+    const newRedirects = entities.filter(
+      (e) => e.entityType === "redirect" && String(e.entityId).startsWith("redirect:new:"),
+    );
+    if (newRedirects.length === 1) {
+      return newRedirects[0];
+    }
+  }
+
+  return null;
+}
+
+function valueMatchesSnapshotBefore(snapshot, mismatch) {
+  const entity = findSnapshotEntityForMismatch(snapshot, mismatch);
   if (!entity) {
     return false;
   }
-  if (entity.entityType === "variant" && mismatch.field === "priceCents") {
-    return mismatch.actual === entity.before?.priceCents;
+  if (entity.entityType === "variant") {
+    if (mismatch.field === "priceCents") {
+      return mismatch.actual === entity.before?.priceCents;
+    }
+    if (mismatch.field === "price") {
+      return mismatch.actual === entity.before?.price;
+    }
+    return mismatch.actual === entity.before?.[mismatch.field];
   }
   if (entity.entityType === "product") {
     if (mismatch.field === "tags") {
@@ -422,6 +972,10 @@ function valueMatchesSnapshotBefore(snapshot, mismatch) {
     return mismatch.actual === entity.before?.[mismatch.field];
   }
   if (entity.entityType === "metafield") {
+    if (typeof mismatch.field === "string" && mismatch.field.endsWith(":type")) {
+      const expectedBeforeType = entity.existed ? (entity.before?.type ?? null) : null;
+      return mismatch.actual === expectedBeforeType;
+    }
     const expectedBefore = entity.existed ? (entity.before?.value ?? null) : null;
     return mismatch.actual === expectedBefore;
   }
@@ -430,13 +984,26 @@ function valueMatchesSnapshotBefore(snapshot, mismatch) {
   }
   if (entity.entityType === "discount") {
     if (!entity.existed) {
-      return mismatch.actual === "EXPIRED" || mismatch.actual === "DELETED" || mismatch.actual === null;
+      return (
+        mismatch.actual === "EXPIRED" ||
+        mismatch.actual === "DELETED" ||
+        mismatch.actual === null
+      );
+    }
+    if (mismatch.field === "startsAt" || mismatch.field === "endsAt") {
+      return timestampsEqual(mismatch.actual, entity.before?.[mismatch.field] ?? null);
     }
     return mismatch.actual === entity.before?.[mismatch.field];
   }
   if (entity.entityType === "redirect") {
     if (!entity.existed) {
       return mismatch.actual === null;
+    }
+    if (mismatch.field === "path") {
+      return normalizePath(mismatch.actual) === normalizePath(entity.before?.path);
+    }
+    if (mismatch.field === "status") {
+      return mismatch.actual === entity.before?.target;
     }
     return mismatch.actual === entity.before?.[mismatch.field];
   }
@@ -649,6 +1216,46 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
           graphqlWritesExecuted: 0,
         };
       }
+      if (latestPlan.status === "DENIED" || latestPlan.decision === "DENY") {
+        return {
+          committed: false,
+          planId: latestPlan.planId,
+          status: "DENIED",
+          decision: "DENY",
+          reason: "Plan was denied by store guardrail policy; zero GraphQL writes executed",
+          violations: latestPlan.policyResult?.violations ?? [],
+          graphqlWritesExecuted: 0,
+        };
+      }
+      if (latestPlan.status === "REJECTED") {
+        return {
+          committed: false,
+          planId: latestPlan.planId,
+          status: "REJECTED",
+          reason: "Plan was rejected and cannot be committed",
+          graphqlWritesExecuted: 0,
+        };
+      }
+      if (latestPlan.status === "PENDING_APPROVAL" && !approver) {
+        return {
+          committed: false,
+          planId: latestPlan.planId,
+          status: "PENDING_APPROVAL",
+          decision: "NEEDS_APPROVAL",
+          reason: "Human approval required in Shopify Admin",
+          violations: latestPlan.policyResult?.violations ?? [],
+          graphqlWritesExecuted: 0,
+        };
+      }
+      if (latestPlan.status !== "PLANNED" && latestPlan.status !== "PENDING_APPROVAL") {
+        return {
+          committed: false,
+          planId: latestPlan.planId,
+          status: latestPlan.status,
+          reason: `Plan status '${latestPlan.status}' is not eligible for commit`,
+          graphqlWritesExecuted: 0,
+        };
+      }
 
       const adapter = adapterFactory(domain);
       const actorName = typeof actor === "string" && actor.trim() ? actor.trim() : "agent";
@@ -756,10 +1363,7 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
       const { enrichedEntities, mutatedFields, expectedAfter } =
         enrichSnapshotWithMutatedMetadata(rawEntities, latestPlan.diff.changes);
       const snapshotId = `snp_${randomBytes(8).toString("hex")}`;
-      const snapshotHash =
-        isEnvelope && typeof rawSnapshot.snapshotHash === "string" && rawSnapshot.snapshotHash.trim()
-          ? rawSnapshot.snapshotHash.trim()
-          : sha256Hex(canonicalStringify(enrichedEntities));
+      const snapshotHash = sha256Hex(canonicalStringify(enrichedEntities));
 
       const snapshotRecord = {
         snapshotId,
@@ -814,6 +1418,32 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
         const partialMismatches = Array.isArray(partialVerification?.mismatches)
           ? partialVerification.mismatches
           : [];
+        const partialReadbackRecords = Array.isArray(partialVerification?.readbackRecords)
+          ? partialVerification.readbackRecords
+          : null;
+        let partialSnapshotHash = snapshotHash;
+        if (partialVerification !== null) {
+          const partialFinalEntities = resolveSnapshotEntityIds(
+            enrichedEntities,
+            null,
+            partialReadbackRecords,
+          );
+          partialSnapshotHash = sha256Hex(canonicalStringify(partialFinalEntities));
+          const partialCommittedAfter = buildCommittedAfter(
+            latestPlan.diff.changes,
+            partialMismatches,
+            null,
+            partialReadbackRecords,
+          );
+          await Promise.resolve(
+            activeStore.saveSnapshot({
+              ...snapshotRecord,
+              entities: partialFinalEntities,
+              snapshotHash: partialSnapshotHash,
+              committedAfter: partialCommittedAfter,
+            }),
+          );
+        }
         const partialReadbackHash =
           partialVerification?.readbackHash ??
           sha256Hex(canonicalStringify({ partialFailure: true, error: errorMessage }));
@@ -827,7 +1457,7 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
           shopDomain: domain,
           operation: latestPlan.operation,
           policyHash: livePolicyHash,
-          snapshotHash,
+          snapshotHash: partialSnapshotHash,
           diffHash: latestPlan.diff.diffHash,
           readbackHash: partialReadbackHash,
           verified: false,
@@ -896,18 +1526,52 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
         typeof adapter.verifyAppliedState === "function"
           ? adapter.verifyAppliedState.bind(adapter)
           : adapter.readBackAndVerify.bind(adapter);
-      const verification = await verifyFn(latestPlan.operation, latestPlan.diff.changes);
-      const mismatches = Array.isArray(verification?.mismatches) ? verification.mismatches : [];
-      const verified =
-        Boolean(verification?.verified) && mismatches.length === 0 && userErrors.length === 0;
-      const readbackHash =
-        verification?.readbackHash ?? sha256Hex(canonicalStringify({ verified, mismatches }));
+      let verification = null;
+      let readBackError = null;
+      try {
+        verification = await verifyFn(latestPlan.operation, latestPlan.diff.changes);
+      } catch (err) {
+        readBackError = err?.message ?? String(err);
+        verification = null;
+      }
 
-      // Record post-commit state on snapshot so rollback CAS can detect subsequent external edits.
-      const committedAfter = buildCommittedAfter(latestPlan.diff.changes, mismatches);
+      const mismatches = Array.isArray(verification?.mismatches) ? verification.mismatches : [];
+      const readbackRecords = Array.isArray(verification?.readbackRecords)
+        ? verification.readbackRecords
+        : null;
+      const verified =
+        readBackError === null &&
+        Boolean(verification?.verified) &&
+        mismatches.length === 0 &&
+        userErrors.length === 0;
+      const readbackHash =
+        verification?.readbackHash ??
+        sha256Hex(
+          canonicalStringify(
+            readBackError
+              ? { verified: false, readBackError, mismatches }
+              : { verified, mismatches },
+          ),
+        );
+
+      // Persist resolved real GIDs and post-commit read-back state, recomputing snapshotHash over final entities.
+      const finalEntities = resolveSnapshotEntityIds(
+        enrichedEntities,
+        applyResult,
+        readbackRecords,
+      );
+      const finalSnapshotHash = sha256Hex(canonicalStringify(finalEntities));
+      const committedAfter = buildCommittedAfter(
+        latestPlan.diff.changes,
+        mismatches,
+        applyResult,
+        readbackRecords,
+      );
       await Promise.resolve(
         activeStore.saveSnapshot({
           ...snapshotRecord,
+          entities: finalEntities,
+          snapshotHash: finalSnapshotHash,
           committedAfter,
         }),
       );
@@ -923,10 +1587,11 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
         shopDomain: domain,
         operation: latestPlan.operation,
         policyHash: livePolicyHash,
-        snapshotHash,
+        snapshotHash: finalSnapshotHash,
         diffHash: latestPlan.diff.diffHash,
         readbackHash,
         verified,
+        ...(readBackError ? { readBackError } : {}),
         mismatches,
         userErrors,
         actor: actorName,
@@ -944,6 +1609,7 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
           snapshotId,
           operation: latestPlan.operation,
           verified,
+          ...(readBackError ? { readBackError } : {}),
           mismatches,
           userErrors,
           actor: actorName,
@@ -954,7 +1620,7 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
         }),
       );
 
-      // 8. Mark plan committed (or committed with drift if read-back caught a mismatch).
+      // 8. Mark plan committed (or committed with drift if read-back caught a mismatch or failed).
       const finalStatus = verified ? "COMMITTED" : "COMMITTED_WITH_DRIFT";
       await Promise.resolve(
         activeStore.savePlan({
@@ -978,12 +1644,13 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
         receiptId,
         status: finalStatus,
         verified,
+        ...(readBackError ? { readBackError } : {}),
         mismatches,
         userErrors,
         appliedCount: applyResult?.appliedCount ?? 0,
         graphqlWritesExecuted,
         policyHash: livePolicyHash,
-        snapshotHash,
+        snapshotHash: finalSnapshotHash,
         diffHash: latestPlan.diff.diffHash,
         readbackHash,
         receipt,
@@ -1056,7 +1723,13 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
     };
   }
 
-  async function rollbackSnapshot({ shopDomain, snapshotId, actor = "merchant", force = false }) {
+  async function rollbackSnapshot({
+    shopDomain,
+    snapshotId,
+    actor = "merchant",
+    approvedBy = null,
+    force = false,
+  }) {
     const domain = normalizeDomain(shopDomain);
     const snapshot = await Promise.resolve(activeStore.getSnapshot(snapshotId, domain));
 
@@ -1130,6 +1803,8 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
 
       const adapter = adapterFactory(domain);
       const actorName = typeof actor === "string" && actor.trim() ? actor.trim() : "merchant";
+      const approver =
+        typeof approvedBy === "string" && approvedBy.trim() ? approvedBy.trim() : null;
 
       // 1. Pre-rollback CAS check: detect external edits made after commit unless force=true.
       if (!force && latestSnapshot.committedAfter) {
@@ -1160,7 +1835,20 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
               ? liveSnap
               : [];
           const expectedChanges = Array.isArray(latestSnapshot.committedAfter)
-            ? latestSnapshot.committedAfter.map((c) => ({ ...c, before: c.after }))
+            ? latestSnapshot.committedAfter.map((c) => {
+                if (!c.meta) {
+                  return { ...c, before: c.after };
+                }
+                const cleanMeta = { ...c.meta };
+                delete cleanMeta.beforeCode;
+                delete cleanMeta.beforeTitle;
+                delete cleanMeta.beforeStatus;
+                delete cleanMeta.beforeStartsAt;
+                delete cleanMeta.beforeEndsAt;
+                delete cleanMeta.beforePath;
+                delete cleanMeta.beforeType;
+                return { ...c, before: c.after, meta: cleanMeta };
+              })
             : [];
           const rawMismatches = checkPreCommitCas(expectedChanges, liveEntities);
           casMismatches =
@@ -1182,14 +1870,114 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
         }
       }
 
-      // 2. Apply inverse GraphQL writes restoring pre-write snapshot state.
-      const restoreResult = await adapter.restoreSnapshot(latestSnapshot);
-      const restoreUserErrors = Array.isArray(restoreResult?.userErrors)
-        ? restoreResult.userErrors
-        : [];
+      // 2 & 3. Apply inverse GraphQL writes and independently verify restored state with crash safety.
+      let restoreResult = null;
+      let restoreUserErrors = [];
+      let verification = null;
+      let rollbackError = null;
+      try {
+        restoreResult = await adapter.restoreSnapshot(latestSnapshot);
+        restoreUserErrors = Array.isArray(restoreResult?.userErrors)
+          ? restoreResult.userErrors
+          : [];
+        verification = await adapter.verifyRestoredState(latestSnapshot);
+      } catch (err) {
+        rollbackError = err?.message ?? String(err);
+        if (restoreResult === null && Array.isArray(err?.userErrors)) {
+          restoreUserErrors = err.userErrors;
+        }
+        try {
+          if (typeof adapter.verifyRestoredState === "function") {
+            verification = await adapter.verifyRestoredState(latestSnapshot);
+          }
+        } catch {
+          verification = null;
+        }
+      }
 
-      // 3. Independently re-read entities to verify restored pre-write state.
-      const verification = await adapter.verifyRestoredState(latestSnapshot);
+      if (rollbackError !== null) {
+        const failMismatches = Array.isArray(verification?.mismatches)
+          ? verification.mismatches
+          : [];
+        const failReadbackHash =
+          verification?.readbackHash ??
+          sha256Hex(
+            canonicalStringify({
+              verified: false,
+              error: rollbackError,
+              mismatches: failMismatches,
+            }),
+          );
+        const timestamp = new Date().toISOString();
+        const receiptId = `rcp_${randomBytes(8).toString("hex")}`;
+        const linkedPlan = latestSnapshot.planId
+          ? await Promise.resolve(activeStore.getPlan(latestSnapshot.planId, domain))
+          : null;
+        const failReceiptPayload = {
+          receiptId,
+          kind: "ROLLBACK",
+          planId: latestSnapshot.planId ?? null,
+          snapshotId: latestSnapshot.snapshotId,
+          shopDomain: domain,
+          operation: `rollback:${latestSnapshot.operation}`,
+          policyHash: linkedPlan?.policyHash ?? null,
+          snapshotHash: latestSnapshot.snapshotHash,
+          diffHash: linkedPlan?.diff?.diffHash ?? null,
+          readbackHash: failReadbackHash,
+          verified: false,
+          error: rollbackError,
+          mismatches: failMismatches,
+          userErrors: restoreUserErrors,
+          actor: actorName,
+          approvedBy: approver,
+          timestamp,
+        };
+        const failReceipt = signReceipt(failReceiptPayload, activeKeys);
+        await Promise.resolve(
+          activeStore.saveReceipt({
+            receiptId,
+            kind: "ROLLBACK",
+            shopDomain: domain,
+            planId: latestSnapshot.planId ?? null,
+            snapshotId: latestSnapshot.snapshotId,
+            operation: `rollback:${latestSnapshot.operation}`,
+            verified: false,
+            error: rollbackError,
+            mismatches: failMismatches,
+            userErrors: restoreUserErrors,
+            actor: actorName,
+            approvedBy: approver,
+            timestamp,
+            createdAt: timestamp,
+            receipt: failReceipt,
+          }),
+        );
+        await Promise.resolve(
+          activeStore.saveSnapshot({
+            ...latestSnapshot,
+            status: "ROLLBACK_FAILED",
+            lastRollbackAttemptAt: timestamp,
+            rollbackReceiptId: receiptId,
+            rollbackVerified: false,
+          }),
+        );
+
+        return {
+          rolledBack: false,
+          status: "ROLLBACK_FAILED",
+          snapshotId: latestSnapshot.snapshotId,
+          planId: latestSnapshot.planId ?? null,
+          receiptId,
+          error: rollbackError,
+          verified: false,
+          mismatches: failMismatches,
+          userErrors: restoreUserErrors,
+          restoredCount: restoreResult?.restoredCount ?? 0,
+          readbackHash: failReadbackHash,
+          receipt: failReceipt,
+        };
+      }
+
       const mismatches = Array.isArray(verification?.mismatches) ? verification.mismatches : [];
       const verified =
         Boolean(verification?.verified) &&
@@ -1221,7 +2009,7 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
         mismatches,
         userErrors: restoreUserErrors,
         actor: actorName,
-        approvedBy: actorName,
+        approvedBy: approver,
         timestamp,
       };
       const receipt = signReceipt(receiptPayload, activeKeys);
@@ -1238,7 +2026,7 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
           mismatches,
           userErrors: restoreUserErrors,
           actor: actorName,
-          approvedBy: actorName,
+          approvedBy: approver,
           timestamp,
           createdAt: timestamp,
           receipt,

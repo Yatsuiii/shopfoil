@@ -149,9 +149,36 @@ export function createMcpHandler(options) {
             }
             const errMessage = err instanceof Error ? err.message : String(err);
             logDiagnostic(`tool ${toolName} failed: ${errMessage}`);
+            const errPayload = { error: errMessage };
+            if (err && typeof err === "object") {
+              if (err.status !== undefined) {
+                errPayload.status = err.status;
+              }
+              const body = err.body && typeof err.body === "object" ? err.body : null;
+              const code = body?.code ?? (typeof err.code === "string" ? err.code : undefined);
+              if (code !== undefined) {
+                errPayload.code = code;
+              }
+              const pricingUrl = body?.pricingUrl ?? body?.pricing_url ?? err.pricingUrl;
+              if (pricingUrl !== undefined) {
+                errPayload.pricingUrl = pricingUrl;
+              }
+              const mismatches = body?.mismatches ?? err.mismatches;
+              if (mismatches !== undefined) {
+                errPayload.mismatches = mismatches;
+              }
+              const snapshotId = body?.snapshotId ?? body?.snapshot_id ?? err.snapshotId;
+              if (snapshotId !== undefined) {
+                errPayload.snapshotId = snapshotId;
+              }
+              const receiptId = body?.receiptId ?? body?.receipt_id ?? err.receiptId;
+              if (receiptId !== undefined) {
+                errPayload.receiptId = receiptId;
+              }
+            }
             return makeResult(id, {
-              content: [{ type: "text", text: JSON.stringify({ error: errMessage }, null, 2) }],
-              structuredContent: { error: errMessage },
+              content: [{ type: "text", text: JSON.stringify(errPayload, null, 2) }],
+              structuredContent: errPayload,
               isError: true
             });
           }

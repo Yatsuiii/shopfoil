@@ -153,19 +153,20 @@ export function verifyReceipt(receipt, publicKeyPem) {
   }
 
   const expectedKeyId = deriveKeyId(normalizedPubPem);
+  const expectedKeyIdBuf = Buffer.from(expectedKeyId, "utf8");
   const providedKeyId = typeof receipt.keyId === "string" ? receipt.keyId.trim() : "";
+  const providedKeyIdBuf = Buffer.from(providedKeyId, "utf8");
   const topKeyIdMatches =
-    providedKeyId.length === expectedKeyId.length &&
-    timingSafeEqual(Buffer.from(providedKeyId, "utf8"), Buffer.from(expectedKeyId, "utf8"));
+    providedKeyIdBuf.length === expectedKeyIdBuf.length &&
+    timingSafeEqual(providedKeyIdBuf, expectedKeyIdBuf);
   const payloadHasKeyId = Object.prototype.hasOwnProperty.call(receipt.payload, "keyId");
-  const payloadKeyIdMatches =
-    !payloadHasKeyId ||
-    (typeof receipt.payload.keyId === "string" &&
-      receipt.payload.keyId.length === expectedKeyId.length &&
-      timingSafeEqual(
-        Buffer.from(receipt.payload.keyId, "utf8"),
-        Buffer.from(expectedKeyId, "utf8"),
-      ));
+  let payloadKeyIdMatches = !payloadHasKeyId;
+  if (payloadHasKeyId && typeof receipt.payload.keyId === "string") {
+    const payloadKeyIdBuf = Buffer.from(receipt.payload.keyId, "utf8");
+    payloadKeyIdMatches =
+      payloadKeyIdBuf.length === expectedKeyIdBuf.length &&
+      timingSafeEqual(payloadKeyIdBuf, expectedKeyIdBuf);
+  }
   const keyIdMatches = topKeyIdMatches && payloadKeyIdMatches;
 
   let canonicalPayload;

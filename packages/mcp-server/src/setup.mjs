@@ -80,7 +80,7 @@ function formatClaudeCodeSection(remoteConfig, demoConfig, demoOnly) {
     );
   }
   lines.push(
-    "Zero-config local demo mode (in-process Shopify 2026-01 mock, 18 SKUs):",
+    "Zero-config local demo mode (in-process Shopify 2026-10 mock, 18 SKUs):",
     "  claude mcp add shopfoil-demo -- npx -y shopfoil-mcp --demo",
     "",
     "Or add demo mode to .mcp.json:",

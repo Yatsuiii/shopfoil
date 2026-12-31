@@ -295,7 +295,7 @@ npx shopfoil-mcp --setup claude-desktop</pre>
 
       <h2>3. Approving Plans, Rollbacks, and Routed-MCP Scope</h2>
       <ul>
-        <li><strong>Approving or rejecting agent plans:</strong> changes exceeding approval thresholds pause in <em>Approvals &amp; Dry-Run Diffs</em> with zero GraphQL writes executed. API tokens cannot self-approve plans, modify guardrails, manage API tokens, or reject approvals. Inspect the before/after SKU diff in Shopify Admin and click <em>Approve &amp; apply</em> or <em>Reject</em>.</li>
+        <li><strong>Approving or rejecting agent plans:</strong> changes exceeding approval thresholds pause in <em>Approvals &amp; Dry-Run Diffs</em> with zero GraphQL writes executed. API tokens cannot self-approve plans, access billing, modify guardrails, read or manage API tokens, or reject approvals. Inspect the before/after SKU diff in Shopify Admin and click <em>Approve &amp; apply</em> or <em>Reject</em>.</li>
         <li><strong>1-click rollback:</strong> open <em>Snapshots &amp; 1-Click Rollback</em>, locate the committed snapshot, and click <em>1-click rollback</em>. ShopFoil restores the exact pre-write values via Shopify GraphQL Admin API <code>2026-10</code>, verifies restoration via independent GraphQL read-back, and issues a signed rollback receipt.</li>
         <li><strong>Verifying receipts:</strong> click <em>Inspect receipt</em> and <em>Verify signature</em> to check the Ed25519 signature and payload hash, or download the JSON receipt for offline verification.</li>
         <li><strong>Routed-MCP enforcement boundary:</strong> ShopFoil enforces guardrails, snapshots, and read-back verification only for mutations routed through ShopFoil MCP or the ShopFoil API. Direct edits made outside ShopFoil (including manual changes in Shopify Admin, other Shopify apps, or direct Shopify API clients) are not intercepted.</li>
@@ -304,7 +304,7 @@ npx shopfoil-mcp --setup claude-desktop</pre>
       <h2>4. Revoking API Tokens and Managing Billing</h2>
       <ul>
         <li><strong>Revoke a token:</strong> open <em>Connect Claude Code / Cursor</em> and click <em>Revoke</em> next to any token. Revoked tokens are rejected immediately with HTTP <code>401</code>.</li>
-        <li><strong>Manage billing (Shopify App Pricing):</strong> Free ($0/mo) includes unlimited read-only dry-run diffs and guardrail policy configuration with zero live Shopify writes. Pro ($29/mo per store, 14-day free trial) unlocks guarded live commits, human approvals, GraphQL <code>2026-10</code> read-back verification, and 1-click rollback. Subscriptions are billed natively through Shopify App Pricing and can be upgraded, downgraded, or canceled anytime in Shopify Admin.</li>
+        <li><strong>Manage billing (Shopify App Pricing):</strong> Free ($0/mo) includes unlimited read-only dry-run diffs, guardrail policy configuration, and scoped Store MCP API tokens (dry-run previews only) with zero live Shopify writes. Pro ($29/mo per store, 14-day free trial) unlocks unlimited guarded live commits, human approvals, GraphQL <code>2026-10</code> read-back verification, and 1-click rollback. Subscriptions are billed natively through Shopify App Pricing and can be upgraded, downgraded, or canceled anytime in Shopify Admin.</li>
       </ul>
 
       <h2>5. Policies and Mailing Address</h2>
@@ -346,7 +346,7 @@ export function renderTermsOfServiceHtml() {
 
       <h2>3. Billing, Free Tier, and 14-Day Free Trial (Shopify App Pricing)</h2>
       <p>
-        ShopFoil offers a single-store <strong>Free</strong> plan ($0/month) for unlimited read-only dry-run diffs and guardrail policy configuration with zero live Shopify writes, and a single-store <strong>Pro</strong> plan ($29/month) for guarded live commits, human approvals, GraphQL <code>2026-10</code> read-back verification, signed receipts, and 1-click rollback.
+        ShopFoil offers a single-store <strong>Free</strong> plan ($0/month) for unlimited read-only dry-run diffs, guardrail policy configuration, and scoped Store MCP API tokens (dry-run previews only) with zero live Shopify writes, and a single-store <strong>Pro</strong> plan ($29/month) for unlimited guarded live commits, human approvals, GraphQL <code>2026-10</code> read-back verification, signed receipts, and 1-click rollback.
         The Pro plan includes a 14-day free trial and is billed natively through Shopify App Pricing on your Shopify invoice. You may change plans or cancel at any time in Shopify Admin; uninstalling ShopFoil stops recurring charges according to Shopify's billing terms.
       </p>
 
