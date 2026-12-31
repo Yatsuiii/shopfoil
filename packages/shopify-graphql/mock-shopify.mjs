@@ -428,6 +428,25 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
     throttleArmed = mode === "throttle_once";
   }
 
+  function paginateArray(items, first, afterCursor) {
+    const list = Array.isArray(items) ? items : [];
+    let startIndex = 0;
+    if (typeof afterCursor === "string" && afterCursor.startsWith("cursor:")) {
+      const parsedIdx = Number.parseInt(afterCursor.slice("cursor:".length), 10);
+      if (Number.isFinite(parsedIdx) && parsedIdx >= 0) {
+        startIndex = parsedIdx;
+      }
+    }
+    const endIndex = Math.min(list.length, startIndex + first);
+    return {
+      nodes: deepClone(list.slice(startIndex, endIndex)),
+      pageInfo: {
+        hasNextPage: endIndex < list.length,
+        endCursor: endIndex > startIndex ? `cursor:${endIndex}` : null,
+      },
+    };
+  }
+
   function formatProductNode(product) {
     return {
       id: product.id,
@@ -435,12 +454,8 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
       handle: product.handle,
       status: product.status,
       tags: [...product.tags],
-      collections: {
-        nodes: deepClone(product.collections ?? []),
-      },
-      metafields: {
-        nodes: deepClone(product.metafields ?? []),
-      },
+      collections: paginateArray(product.collections ?? [], 25, null),
+      metafields: paginateArray(product.metafields ?? [], 50, null),
       variants: {
         nodes: state.variants
           .filter((v) => v.productId === product.id)
@@ -469,6 +484,20 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
     if (!discount) {
       return null;
     }
+    const customerSelection = discount.customerSelection
+      ? deepClone(discount.customerSelection)
+      : {
+          __typename: "DiscountCustomerAll",
+          allCustomers: true,
+        };
+    const items = discount.customerGets?.items
+      ? deepClone(discount.customerGets.items)
+      : discount.itemsSelection
+        ? deepClone(discount.itemsSelection)
+        : {
+            __typename: "AllDiscountItems",
+            allItems: true,
+          };
     return {
       id: discount.id,
       codeDiscount: {
@@ -484,10 +513,12 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
             },
           ],
         },
+        customerSelection,
         customerGets: {
           value: {
             percentage: discount.percentage,
           },
+          items,
         },
       },
     };
@@ -1186,6 +1217,28 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
           urlRedirect: found ? deepClone(found) : null,
         },
         extensions: buildCostExtension(3),
+      });
+    }
+
+    if (queryStr.includes("product(id:")) {
+      const product = state.products.find((p) => p.id === variables.id);
+      if (!product) {
+        return makeJsonResponse(200, {
+          data: { product: null },
+          extensions: buildCostExtension(3),
+        });
+      }
+      const after = typeof variables.after === "string" ? variables.after : null;
+      const result = { id: product.id };
+      if (queryStr.includes("collections(")) {
+        result.collections = paginateArray(product.collections ?? [], 50, after);
+      }
+      if (queryStr.includes("metafields(")) {
+        result.metafields = paginateArray(product.metafields ?? [], 50, after);
+      }
+      return makeJsonResponse(200, {
+        data: { product: result },
+        extensions: buildCostExtension(5),
       });
     }
 

@@ -172,7 +172,7 @@ function renderPublicLayout({ title, subtitle, activePath, bodyHtml }) {
 <body>
   <header>
     <div class="header-inner">
-      <a href="/" class="brand">
+      <a href="/support" class="brand">
         <svg viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true">
           <rect x="1.5" y="1.5" width="17" height="17" rx="4.5" fill="#303030" />
           <path d="M5.75 7.25h8.5M5.75 10.25h5.25M5.75 13.25h3.5" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" />
@@ -208,12 +208,12 @@ export function renderPrivacyPolicyHtml() {
     subtitle: "How ShopFoil handles Shopify store configuration, execution diffs, snapshots, and tokens.",
     activePath: "/privacy",
     bodyHtml: `
-      <p class="meta">Effective date: December 30, 2026</p>
+      <p class="meta">Effective date: December 31, 2026</p>
 
       <h2>1. Overview and Zero Protected Customer Data Posture</h2>
       <p>
         ShopFoil is a Shopify Admin guardrail, dry-run diff, read-back verification, and rollback app for AI agents connecting via the Model Context Protocol (MCP).
-        ShopFoil requests only four non-customer Shopify Admin GraphQL scopes: <code>write_products</code>, <code>write_discounts</code>, <code>write_metaobjects</code>, and <code>write_content</code>.
+        ShopFoil requests only four non-customer Shopify Admin GraphQL scopes: <code>write_products</code>, <code>write_discounts</code>, <code>write_content</code>, and <code>write_online_store_navigation</code>.
       </p>
       <p>
         ShopFoil does <strong>not</strong> request order, customer, draft order, checkout, or fulfillment scopes, and does <strong>not</strong> collect, process, or store Protected Customer Data (customer names, emails, phone numbers, shipping addresses, or order histories).
@@ -222,7 +222,7 @@ export function renderPrivacyPolicyHtml() {
       <h2>2. Store Operational Data Stored in Cloudflare D1</h2>
       <p>To enforce guardrails and support 1-click rollback for an installed store, ShopFoil stores only the following merchant-scoped operational records in Cloudflare D1:</p>
       <ul>
-        <li><strong>Store installation record:</strong> your <code>.myshopify.com</code> domain, granted OAuth scope list, and Shopify offline access token needed to execute approved Admin GraphQL calls.</li>
+        <li><strong>Store installation record:</strong> your <code>.myshopify.com</code> domain, granted OAuth scope list, and encrypted Shopify offline access and refresh tokens needed to execute approved Admin GraphQL calls.</li>
         <li><strong>Guardrail policy settings:</strong> numeric price drop/increase caps, minimum price floor, batch limits, discount caps, human approval toggles, and protected product tags or collection handles.</li>
         <li><strong>Execution plans and pre-write snapshots:</strong> content-hashed before/after diffs and pre-write snapshots of targeted product variant prices, product metadata, discount rules, pages, and URL redirects.</li>
         <li><strong>Signed Ed25519 receipts:</strong> tamper-evident execution and rollback receipts binding policy hashes, snapshot hashes, diff hashes, and independent GraphQL read-back outcomes.</li>
@@ -231,7 +231,7 @@ export function renderPrivacyPolicyHtml() {
 
       <h2>3. Data Retention, Uninstall, and Deletion</h2>
       <ul>
-        <li><strong>Immediate uninstall token revocation:</strong> when you uninstall ShopFoil from Shopify Admin, Shopify sends the <code>app/uninstalled</code> webhook and ShopFoil immediately clears the stored Shopify offline access token for your store.</li>
+        <li><strong>Immediate uninstall token revocation:</strong> when you uninstall ShopFoil from Shopify Admin, Shopify sends the <code>app/uninstalled</code> webhook and ShopFoil immediately clears stored Shopify access and refresh tokens and revokes Store MCP API tokens for your store.</li>
         <li><strong>Full store purge (<code>shop/redact</code>):</strong> within 48 hours of uninstall (when Shopify triggers the mandatory <code>shop/redact</code> compliance webhook), or earlier upon merchant email request, ShopFoil permanently deletes all store records from Cloudflare D1 (shop record, policies, plans, snapshots, receipts, and API tokens).</li>
       </ul>
 
@@ -242,9 +242,10 @@ export function renderPrivacyPolicyHtml() {
         Because ShopFoil stores zero customer personal data, customer data requests and customer redaction webhooks are acknowledged with zero customer records held, while <code>shop/redact</code> purges all store operational data.
       </p>
 
-      <h2>5. Security and Data Sharing</h2>
+      <h2>5. Security, Routed-MCP Boundary, and Data Sharing</h2>
       <p>
-        ShopFoil communicates exclusively with Shopify Admin over HTTPS using Shopify GraphQL Admin API <code>2026-01</code>, verifies embedded requests using App Bridge HS256 session tokens, and enforces strict <code>frame-ancestors</code> Content Security Policy headers.
+        ShopFoil communicates exclusively with Shopify Admin over HTTPS using Shopify GraphQL Admin API <code>2026-10</code>, verifies embedded requests using App Bridge HS256 session tokens, and enforces strict <code>frame-ancestors</code> Content Security Policy headers.
+        ShopFoil only intercepts, validates, snapshots, and verifies mutations routed through ShopFoil MCP or the ShopFoil API; edits performed outside ShopFoil (such as direct edits in Shopify Admin, third-party apps, or direct Shopify API clients) are not intercepted.
         ShopFoil does not sell merchant data or share store data with third-party advertisers. Infrastructure hosting and database storage are provided by Cloudflare Workers and Cloudflare D1.
       </p>
 
@@ -281,7 +282,7 @@ export function renderSupportPageHtml() {
 
       <h2>2. Four-Step Setup</h2>
       <ol>
-        <li><strong>Install ShopFoil from Shopify Admin:</strong> install the app and open ShopFoil directly inside Shopify Admin. Choose a plan (7-day free trial) via Shopify Managed Pricing when ready.</li>
+        <li><strong>Install ShopFoil from Shopify Admin:</strong> install the app and open ShopFoil directly inside Shopify Admin. Start on the Free plan ($0/mo) for unlimited read-only dry-run diffs, or choose Pro ($29/mo, 14-day free trial) via Shopify App Pricing to enable live writes, approvals, and rollbacks.</li>
         <li><strong>Review Store Guardrails:</strong> open the <em>Store Guardrails</em> tab to verify or adjust your maximum price drop percentage, minimum price floor, batch size cap, approval thresholds, and locked product tags or collection handles.</li>
         <li><strong>Mint a Store MCP API Token:</strong> open the <em>Connect Claude Code / Cursor</em> tab, enter a label (for example, <code>Claude Code Laptop</code>), click <em>Create API token</em>, and copy the secret token once.</li>
         <li><strong>Connect your MCP client:</strong> configure Claude Code, Cursor, or Claude Desktop using the open-source MCP server:
@@ -292,17 +293,18 @@ npx shopfoil-mcp --setup claude-desktop</pre>
         </li>
       </ol>
 
-      <h2>3. Approving Plans and Running 1-Click Rollback</h2>
+      <h2>3. Approving Plans, Rollbacks, and Routed-MCP Scope</h2>
       <ul>
-        <li><strong>Approving or rejecting agent plans:</strong> changes exceeding approval thresholds pause in <em>Approvals &amp; Dry-Run Diffs</em> with zero GraphQL writes executed. API tokens cannot self-approve plans. Inspect the before/after SKU diff in Shopify Admin and click <em>Approve &amp; apply</em> or <em>Reject</em>.</li>
-        <li><strong>1-click rollback:</strong> open <em>Snapshots &amp; 1-Click Rollback</em>, locate the committed snapshot, and click <em>1-click rollback</em>. ShopFoil restores the exact pre-write values, verifies restoration via independent GraphQL read-back, and issues a signed rollback receipt.</li>
+        <li><strong>Approving or rejecting agent plans:</strong> changes exceeding approval thresholds pause in <em>Approvals &amp; Dry-Run Diffs</em> with zero GraphQL writes executed. API tokens cannot self-approve plans, modify guardrails, manage API tokens, or reject approvals. Inspect the before/after SKU diff in Shopify Admin and click <em>Approve &amp; apply</em> or <em>Reject</em>.</li>
+        <li><strong>1-click rollback:</strong> open <em>Snapshots &amp; 1-Click Rollback</em>, locate the committed snapshot, and click <em>1-click rollback</em>. ShopFoil restores the exact pre-write values via Shopify GraphQL Admin API <code>2026-10</code>, verifies restoration via independent GraphQL read-back, and issues a signed rollback receipt.</li>
         <li><strong>Verifying receipts:</strong> click <em>Inspect receipt</em> and <em>Verify signature</em> to check the Ed25519 signature and payload hash, or download the JSON receipt for offline verification.</li>
+        <li><strong>Routed-MCP enforcement boundary:</strong> ShopFoil enforces guardrails, snapshots, and read-back verification only for mutations routed through ShopFoil MCP or the ShopFoil API. Direct edits made outside ShopFoil (including manual changes in Shopify Admin, other Shopify apps, or direct Shopify API clients) are not intercepted.</li>
       </ul>
 
       <h2>4. Revoking API Tokens and Managing Billing</h2>
       <ul>
         <li><strong>Revoke a token:</strong> open <em>Connect Claude Code / Cursor</em> and click <em>Revoke</em> next to any token. Revoked tokens are rejected immediately with HTTP <code>401</code>.</li>
-        <li><strong>Manage billing:</strong> subscriptions are billed natively through Shopify Managed Pricing (Starter $19/mo, Pro $49/mo, Agency $129/mo, each with a 7-day free trial). Upgrade, downgrade, or cancel anytime via the <em>Manage plan</em> link in Shopify Admin or Shopify's Apps and sales channels billing settings.</li>
+        <li><strong>Manage billing (Shopify App Pricing):</strong> Free ($0/mo) includes unlimited read-only dry-run diffs and guardrail policy configuration with zero live Shopify writes. Pro ($29/mo per store, 14-day free trial) unlocks guarded live commits, human approvals, GraphQL <code>2026-10</code> read-back verification, and 1-click rollback. Subscriptions are billed natively through Shopify App Pricing and can be upgraded, downgraded, or canceled anytime in Shopify Admin.</li>
       </ul>
 
       <h2>5. Policies and Mailing Address</h2>
@@ -326,11 +328,14 @@ export function renderTermsOfServiceHtml() {
     subtitle: "Terms governing use of the ShopFoil Shopify Admin app and open-source MCP server.",
     activePath: "/terms",
     bodyHtml: `
-      <p class="meta">Effective date: December 30, 2026</p>
+      <p class="meta">Effective date: December 31, 2026</p>
 
-      <h2>1. Service Description</h2>
+      <h2>1. Service Description and Routed-MCP Scope</h2>
       <p>
-        ShopFoil provides pre-write dry-run diffs, deterministic store guardrail evaluation, human approval workflows, independent Shopify Admin GraphQL read-back verification, signed Ed25519 execution receipts, and 1-click snapshot rollback for Shopify stores connected to AI agents via MCP.
+        ShopFoil provides pre-write dry-run diffs, deterministic store guardrail evaluation, human approval workflows, independent Shopify Admin GraphQL <code>2026-10</code> read-back verification, signed Ed25519 execution receipts, and 1-click snapshot rollback for Shopify stores connected to AI agents via MCP using four non-customer scopes (<code>write_products</code>, <code>write_discounts</code>, <code>write_content</code>, and <code>write_online_store_navigation</code>).
+      </p>
+      <p>
+        <strong>Bypass boundary disclosure:</strong> ShopFoil enforces guardrails, approvals, and pre-write snapshots only for mutations routed through ShopFoil MCP or the ShopFoil API. Edits made outside ShopFoil MCP/API (for example, direct edits in Shopify Admin, other installed Shopify apps, or direct Shopify API clients) are not intercepted or controlled by ShopFoil.
       </p>
 
       <h2>2. Merchant Responsibility for Guardrails and Approvals</h2>
@@ -339,10 +344,10 @@ export function renderTermsOfServiceHtml() {
         ShopFoil evaluates deterministic rules before mutation and captures pre-write snapshots for rollback, but merchants remain solely responsible for their catalog pricing, discounts, content, and legal compliance.
       </p>
 
-      <h2>3. Billing and 7-Day Free Trial (Shopify Managed Pricing)</h2>
+      <h2>3. Billing, Free Tier, and 14-Day Free Trial (Shopify App Pricing)</h2>
       <p>
-        Paid plans (Starter at $19/month, Pro at $49/month, and Agency at $129/month) are billed natively through Shopify Managed Pricing on your Shopify invoice.
-        Every plan includes a 7-day free trial. You may change plans or cancel at any time in Shopify Admin; uninstalling ShopFoil stops recurring charges according to Shopify's billing terms.
+        ShopFoil offers a single-store <strong>Free</strong> plan ($0/month) for unlimited read-only dry-run diffs and guardrail policy configuration with zero live Shopify writes, and a single-store <strong>Pro</strong> plan ($29/month) for guarded live commits, human approvals, GraphQL <code>2026-10</code> read-back verification, signed receipts, and 1-click rollback.
+        The Pro plan includes a 14-day free trial and is billed natively through Shopify App Pricing on your Shopify invoice. You may change plans or cancel at any time in Shopify Admin; uninstalling ShopFoil stops recurring charges according to Shopify's billing terms.
       </p>
 
       <h2>4. Open-Source MCP Server License</h2>

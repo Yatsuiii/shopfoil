@@ -13,6 +13,7 @@ import {
   isValidShopDomain,
   verifyAppBridgeSessionToken,
   verifyShopifyOAuthHmac,
+  verifyShopifyWebhookHmac,
 } from "../shopify-admin/auth.mjs";
 import {
   renderPrivacyPolicyHtml,
@@ -87,7 +88,7 @@ function parseCookies(cookieHeader) {
 
 function renderIndexHtml(shopParam, { shopifyApiKey, demoMode, demoShop }) {
   const appBridgeSnippet = shopifyApiKey
-    ? `<meta name="shopify-api-key" content="${escapeHtmlAttr(shopifyApiKey)}" />\n  <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>`
+    ? `<meta name="shopify-api-key" content="${escapeHtmlAttr(shopifyApiKey)}" />\n  <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>\n  <script src="https://cdn.shopify.com/shopifycloud/polaris.js"></script>`
     : "";
 
   const bootData = {
@@ -243,7 +244,12 @@ async function exchangeManagedInstallToken({
     const err = new Error(
       `Shopify Managed Install token exchange failed with status ${response.status}: ${errText.slice(0, 200)}`,
     );
-    err.statusCode = 502;
+    if (response.status === 400 || response.status === 401) {
+      err.statusCode = 401;
+      err.retrySession = true;
+    } else {
+      err.statusCode = 502;
+    }
     throw err;
   }
 
@@ -339,7 +345,7 @@ async function handleOAuthCallbackRoute(request, url, config, d1Store, overrides
 
   const savedState = await d1Store.consumeOAuthState(state);
   const cookies = parseCookies(request.headers.get("cookie") || "");
-  const cookieMatches = !cookies.shopfoil_oauth_state || cookies.shopfoil_oauth_state === state;
+  const cookieMatches = Boolean(cookies.shopfoil_oauth_state) && cookies.shopfoil_oauth_state === state;
 
   if (!savedState || savedState.shop !== shop || !cookieMatches) {
     return jsonResponse(403, { ok: false, error: "Invalid or expired OAuth state nonce" });
@@ -434,7 +440,7 @@ export function createWorkerHandler(overrides = {}) {
         const pathname = url.pathname;
         const shopParam = url.searchParams.get("shop") || "";
         const config = resolveRuntimeConfig(env, url);
-        const cspHeader = buildCspHeader(shopParam);
+        const cspHeader = buildCspHeader(shopParam, url.searchParams.get("host") || "");
 
         // 0. Public compliance & support HTML pages (unauthenticated, no D1 required)
         if (method === "GET" && pathname === "/privacy") {
@@ -515,7 +521,9 @@ export function createWorkerHandler(overrides = {}) {
           });
         }
 
-        const d1Store = createD1Store(env.SHOPFOIL_DB);
+        const d1Store = createD1Store(env.SHOPFOIL_DB, {
+          encryptionKey: String(env?.SHOPFOIL_ENCRYPTION_KEY || "").trim(),
+        });
 
         // 4. Durable D1 OAuth install + callback routes
         if (method === "GET" && pathname === "/auth/install") {
@@ -535,6 +543,17 @@ export function createWorkerHandler(overrides = {}) {
           return jsonResponse(status, { ok: false, error: err?.message || "Invalid request body" });
         }
 
+        // 5b. Pre-auth Shopify webhook HMAC verification BEFORE any D1 query or hydration
+        if (pathname.startsWith("/webhooks/")) {
+          const hmacHeader = request.headers.get("x-shopify-hmac-sha256") || "";
+          if (!verifyShopifyWebhookHmac(rawBodyBuffer, hmacHeader, config.shopifyApiSecret)) {
+            return jsonResponse(401, {
+              ok: false,
+              error: "Invalid or missing X-Shopify-Hmac-Sha256 signature",
+            });
+          }
+        }
+
         // 6. Resolve active shopDomain for request-scoped D1 cache hydration
         let targetShopDomain = null;
         let resolvedAuthType = null;
@@ -542,7 +561,9 @@ export function createWorkerHandler(overrides = {}) {
         let jwtFailureReason = null;
 
         const bearerToken = extractBearerToken(request);
-        if (bearerToken) {
+        if (pathname.startsWith("/webhooks/")) {
+          targetShopDomain = extractWebhookShopDomain(request, rawBodyBuffer);
+        } else if (bearerToken) {
           const resolvedToken = await d1Store.resolveApiToken(bearerToken);
           if (resolvedToken?.shopDomain) {
             targetShopDomain = resolvedToken.shopDomain;
@@ -560,8 +581,6 @@ export function createWorkerHandler(overrides = {}) {
               jwtFailureReason = jwt.reason || "invalid_jwt";
             }
           }
-        } else if (pathname.startsWith("/webhooks/")) {
-          targetShopDomain = extractWebhookShopDomain(request, rawBodyBuffer);
         } else if (config.demoMode) {
           targetShopDomain = config.demoShop;
         }
@@ -812,10 +831,15 @@ export function createWorkerHandler(overrides = {}) {
           typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 600
             ? err.statusCode
             : 500;
-        return jsonResponse(status, {
-          ok: false,
-          error: err?.message || "Internal worker error",
-        });
+        const extraHeaders = err?.retrySession ? SESSION_RETRY_HEADERS : {};
+        return jsonResponse(
+          status,
+          {
+            ok: false,
+            error: err?.message || "Internal worker error",
+          },
+          extraHeaders,
+        );
       }
     },
   };

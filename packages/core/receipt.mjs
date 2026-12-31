@@ -52,13 +52,20 @@ export function signReceipt(payload, { privateKeyPem, keyId } = {}) {
     throw new TypeError("signReceipt requires a PEM-encoded Ed25519 privateKeyPem");
   }
 
-  let resolvedKeyId = keyId;
-  if (!resolvedKeyId) {
-    const derivedPub = createPublicKey(privateKeyPem).export({ type: "spki", format: "pem" });
-    resolvedKeyId = deriveKeyId(derivedPub);
+  const derivedPub = createPublicKey(privateKeyPem).export({ type: "spki", format: "pem" });
+  const derivedKeyId = deriveKeyId(derivedPub);
+  if (keyId !== undefined && keyId !== null && String(keyId).trim() !== "") {
+    if (String(keyId).trim() !== derivedKeyId) {
+      throw new TypeError("Provided keyId does not match privateKeyPem");
+    }
   }
+  const resolvedKeyId = derivedKeyId;
+  const signedPayload = {
+    ...payload,
+    keyId: resolvedKeyId,
+  };
 
-  const canonicalPayload = canonicalStringify(payload);
+  const canonicalPayload = canonicalStringify(signedPayload);
   const payloadHash = sha256Hex(canonicalPayload);
   const signatureHex = cryptoSign(null, buildSigningMessage(canonicalPayload), privateKeyPem).toString("hex");
 
@@ -66,7 +73,7 @@ export function signReceipt(payload, { privateKeyPem, keyId } = {}) {
     version: RECEIPT_VERSION,
     keyId: resolvedKeyId,
     algorithm: RECEIPT_ALGORITHM,
-    payload,
+    payload: signedPayload,
     payloadHash,
     signatureHex,
   };
@@ -75,10 +82,11 @@ export function signReceipt(payload, { privateKeyPem, keyId } = {}) {
 /**
  * Offline cryptographic verification of a signed ShopFoil receipt.
  * Never throws on malformed or tampered inputs; returns a structured verdict.
+ * Enforces that receipt.keyId (and payload.keyId when present) matches deriveKeyId(publicKeyPem).
  *
  * @param {Record<string, unknown>} receipt
  * @param {string} publicKeyPem
- * @returns {{ valid: boolean, reason: string, payloadHashMatches: boolean, signatureValid: boolean }}
+ * @returns {{ valid: boolean, reason: string, payloadHashMatches: boolean, signatureValid: boolean, keyIdMatches: boolean }}
  */
 export function verifyReceipt(receipt, publicKeyPem) {
   if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
@@ -87,6 +95,7 @@ export function verifyReceipt(receipt, publicKeyPem) {
       reason: "Receipt must be a non-null object",
       payloadHashMatches: false,
       signatureValid: false,
+      keyIdMatches: false,
     };
   }
 
@@ -96,6 +105,7 @@ export function verifyReceipt(receipt, publicKeyPem) {
       reason: "Missing publicKeyPem for receipt verification",
       payloadHashMatches: false,
       signatureValid: false,
+      keyIdMatches: false,
     };
   }
 
@@ -105,6 +115,7 @@ export function verifyReceipt(receipt, publicKeyPem) {
       reason: `Unsupported receipt version: ${String(receipt.version)}`,
       payloadHashMatches: false,
       signatureValid: false,
+      keyIdMatches: false,
     };
   }
 
@@ -114,6 +125,7 @@ export function verifyReceipt(receipt, publicKeyPem) {
       reason: `Unsupported receipt algorithm: ${String(receipt.algorithm)}`,
       payloadHashMatches: false,
       signatureValid: false,
+      keyIdMatches: false,
     };
   }
 
@@ -123,8 +135,38 @@ export function verifyReceipt(receipt, publicKeyPem) {
       reason: "Receipt payload must be a non-null object",
       payloadHashMatches: false,
       signatureValid: false,
+      keyIdMatches: false,
     };
   }
+
+  let normalizedPubPem;
+  try {
+    normalizedPubPem = createPublicKey(publicKeyPem).export({ type: "spki", format: "pem" });
+  } catch {
+    return {
+      valid: false,
+      reason: "Invalid publicKeyPem for receipt verification",
+      payloadHashMatches: false,
+      signatureValid: false,
+      keyIdMatches: false,
+    };
+  }
+
+  const expectedKeyId = deriveKeyId(normalizedPubPem);
+  const providedKeyId = typeof receipt.keyId === "string" ? receipt.keyId.trim() : "";
+  const topKeyIdMatches =
+    providedKeyId.length === expectedKeyId.length &&
+    timingSafeEqual(Buffer.from(providedKeyId, "utf8"), Buffer.from(expectedKeyId, "utf8"));
+  const payloadHasKeyId = Object.prototype.hasOwnProperty.call(receipt.payload, "keyId");
+  const payloadKeyIdMatches =
+    !payloadHasKeyId ||
+    (typeof receipt.payload.keyId === "string" &&
+      receipt.payload.keyId.length === expectedKeyId.length &&
+      timingSafeEqual(
+        Buffer.from(receipt.payload.keyId, "utf8"),
+        Buffer.from(expectedKeyId, "utf8"),
+      ));
+  const keyIdMatches = topKeyIdMatches && payloadKeyIdMatches;
 
   let canonicalPayload;
   try {
@@ -135,6 +177,7 @@ export function verifyReceipt(receipt, publicKeyPem) {
       reason: `Failed to canonicalize receipt payload: ${err.message}`,
       payloadHashMatches: false,
       signatureValid: false,
+      keyIdMatches,
     };
   }
 
@@ -151,7 +194,7 @@ export function verifyReceipt(receipt, publicKeyPem) {
       signatureValid = cryptoVerify(
         null,
         buildSigningMessage(canonicalPayload),
-        publicKeyPem,
+        normalizedPubPem,
         Buffer.from(sigHex, "hex"),
       );
     } catch {
@@ -159,14 +202,16 @@ export function verifyReceipt(receipt, publicKeyPem) {
     }
   }
 
-  const valid = payloadHashMatches && signatureValid;
-  let reason = "Valid Ed25519 receipt signature and payload hash";
+  const valid = payloadHashMatches && signatureValid && keyIdMatches;
+  let reason = "Valid Ed25519 receipt signature, keyId, and payload hash";
   if (!payloadHashMatches && !signatureValid) {
     reason = "Payload hash mismatch and invalid Ed25519 signature";
   } else if (!payloadHashMatches) {
     reason = "Payload hash mismatch (receipt payload does not match payloadHash)";
   } else if (!signatureValid) {
     reason = "Invalid Ed25519 signature for receipt payload";
+  } else if (!keyIdMatches) {
+    reason = "Receipt keyId mismatch with provided publicKeyPem";
   }
 
   return {
@@ -174,5 +219,6 @@ export function verifyReceipt(receipt, publicKeyPem) {
     reason,
     payloadHashMatches,
     signatureValid,
+    keyIdMatches,
   };
 }

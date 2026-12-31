@@ -6,7 +6,7 @@ Zero external runtime dependencies. Requires Node.js >=20.
 
 ## Quickstart (Zero-Config Local Demo)
 
-Run the stdio MCP server against the built-in Shopify `2026-01` GraphQL simulator (18 SKUs, including `vip-locked` and `flagship-locked` protected items) with no Shopify Partner credentials required:
+Run the stdio MCP server against the built-in Shopify `2026-10` GraphQL simulator (18 SKUs, including `vip-locked` and `flagship-locked` protected items) with no Shopify Partner credentials required:
 
 ```bash
 npx -y shopfoil-mcp --demo
@@ -64,14 +64,18 @@ API tokens can preview plans, commit `ALLOW` plans, verify receipts, and roll ba
 
 Every mutation follows a four-stage loop:
 
-1. **Dry-run preview**: fetches live Shopify state over GraphQL `2026-01` (0 writes), builds a content-hashed before/after diff table, and evaluates fail-closed guardrails (`ALLOW`, `NEEDS_APPROVAL`, or `DENY`).
-2. **Pre-write snapshot**: captures exact `before` values before mutating. `DENIED` plans and unapproved `PENDING_APPROVAL` plans execute 0 GraphQL writes.
+1. **Dry-run preview**: fetches live Shopify state over GraphQL `2026-10` (0 writes), builds a content-hashed before/after diff table, and evaluates fail-closed guardrails (`ALLOW`, `NEEDS_APPROVAL`, or `DENY`).
+2. **Pre-write snapshot and live CAS check**: re-reads live Shopify state, aborts on stale drift (`STALE_PLAN_CONFLICT`), re-evaluates live store policy, and persists exact `before` values before mutating. `DENIED` plans and unapproved `PENDING_APPROVAL` plans execute 0 GraphQL writes.
 3. **Independent GraphQL read-back**: re-queries Shopify after mutation to detect silent price drift or `userErrors`.
-4. **Signed Ed25519 receipt and rollback**: hashes policy, snapshot, diff, and read-back into an offline-verifiable receipt and supports 1-click snapshot restoration.
+4. **Signed Ed25519 receipt and rollback**: hashes policy, snapshot, diff, `userErrors`, and read-back into an offline-verifiable receipt and supports 1-click snapshot restoration with pre-rollback conflict detection.
 
 ## Shopify API Scope Posture
 
-ShopFoil uses Shopify Admin GraphQL `2026-01` only and requests 4 non-PCD scopes: `write_products`, `write_discounts`, `write_metaobjects`, and `write_content`. Zero Protected Customer Data scopes and zero `write_themes` scope in v1.
+ShopFoil uses Shopify Admin GraphQL `2026-10` only and requests 4 non-PCD scopes: `write_products`, `write_discounts`, `write_content`, and `write_online_store_navigation`. Zero Protected Customer Data scopes and zero `write_themes` scope in v1.
+
+## Governance and Bypass Boundary
+
+ShopFoil governs writes routed through ShopFoil MCP tools or the ShopFoil API. It cannot intercept or block direct edits made in Shopify Admin, writes performed by other installed Shopify apps, or external scripts holding separate Shopify Admin API tokens. If an external actor modifies an entity between preview and commit, or between commit and rollback, ShopFoil's compare-and-swap checks detect the drift and refuse to overwrite silently (`STALE_PLAN_CONFLICT` or `ROLLBACK_CONFLICT`).
 
 ## License
 

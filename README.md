@@ -4,7 +4,7 @@
 
 Wiring Claude Code or Cursor directly into Shopify Admin gives an agent raw mutation access over live store revenue. A single bad bulk edit can misprice SKUs to `$0.00`, push a `-50%` drop past margin floors, or overwrite `vip-locked` flagship products, with no pre-write diff and no instant rollback.
 
-ShopFoil sits between your MCP client and the Shopify Admin GraphQL API (`2026-01`). Every write follows a strict four-stage execution loop:
+ShopFoil sits between your MCP client and the Shopify Admin GraphQL API (`2026-10`). Every write routed through ShopFoil follows a strict four-stage execution loop:
 
 1. **Dry-run preview**: reads live Shopify state via GraphQL (zero writes), computes a content-hashed diff, and evaluates deterministic store guardrails (`ALLOW`, `NEEDS_APPROVAL`, or `DENY`).
 2. **Pre-write snapshot**: before any mutation runs, snapshots the exact `before` values of every target entity. Denied plans and unapproved `NEEDS_APPROVAL` plans execute zero GraphQL writes.
@@ -15,7 +15,7 @@ Zero external runtime dependencies. Built on Node.js >=20 ESM built-ins (`node:c
 
 ## Quickstart (Zero-Config Local Demo)
 
-No Shopify Partner credentials are required to test the full approval UI, MCP server, policy engine, drift detector, and rollback loop locally. Demo mode runs an in-process Shopify Admin GraphQL `2026-01` simulator seeded with 18 SKUs (including `vip-locked` and `flagship-locked` items).
+No Shopify Partner credentials are required to test the full approval UI, MCP server, policy engine, drift detector, and rollback loop locally. Demo mode runs an in-process Shopify Admin GraphQL `2026-10` simulator seeded with 18 SKUs (including `vip-locked` and `flagship-locked` items).
 
 ```bash
 # 1. Run the embedded Shopify Admin UI + local API in demo mode
@@ -70,13 +70,14 @@ Every check fails closed (`DENY`) on missing, `NaN`, negative, or malformed nume
 
 ## Shopify API Contract and v1 Scope Boundaries
 
-- **GraphQL-only (`2026-01`)**: uses `productVariantsBulkUpdate`, `productUpdate`, `metafieldsSet`, `discountCodeBasicCreate`, `discountCodeBasicUpdate`, `pageUpdate`, and `urlRedirectCreate` with leaky-bucket `throttleStatus` tracking. Zero deprecated REST Admin API calls.
+- **GraphQL-only (`2026-10`)**: uses `productVariantsBulkUpdate`, `productUpdate`, `metafieldsSet`, `discountCodeBasicCreate`, `discountCodeBasicUpdate`, `pageUpdate`, and `urlRedirectCreate` with leaky-bucket `throttleStatus` tracking. Zero deprecated REST Admin API calls.
 - **Zero-PCD OAuth scopes (4)**:
   - `write_products`
   - `write_discounts`
-  - `write_metaobjects`
   - `write_content`
-- **Compliance webhooks**: implements timing-safe HMAC-SHA256 verification on `/webhooks/customers/data_request`, `/webhooks/customers/redact`, and `/webhooks/shop/redact`, plus App Bridge HS256 JWT validation and `frame-ancestors` CSP headers.
+  - `write_online_store_navigation`
+- **Enforcement boundary**: ShopFoil only governs writes routed through ShopFoil MCP or Store MCP API tokens. Direct Shopify Admin edits, CSV imports, Shopify Flow, or agents holding separate Shopify Admin credentials bypass ShopFoil.
+- **Compliance and lifecycle webhooks**: implements timing-safe HMAC-SHA256 verification on `/webhooks/app/uninstalled`, `/webhooks/app_subscriptions/update`, `/webhooks/customers/data_request`, `/webhooks/customers/redact`, and `/webhooks/shop/redact`, plus App Bridge HS256 JWT validation and strict `frame-ancestors` CSP headers.
 - **Explicit v1 exclusions**:
   - `write_themes` is deferred to v2 because Shopify requires a Protected Scope Exemption review for theme writes.
   - Orders and Customers scopes are intentionally excluded in v1 so ShopFoil holds zero Protected Customer Data (zero-PII posture).
@@ -86,21 +87,20 @@ Every check fails closed (`DENY`) on missing, `NaN`, negative, or malformed nume
 ```text
 packages/core/             Canonical JSON/SHA-256, fail-closed policy engine, diff builder,
                            Ed25519 receipts, atomic JSON store, and execution engine
-packages/shopify-graphql/  Shopify 2026-01 GraphQL client, operations adapter, and fault-injectable simulator
+packages/shopify-graphql/  Shopify 2026-10 GraphQL client, operations adapter, and fault-injectable simulator
 packages/mcp-server/       Stdio JSON-RPC 2.0 MCP server CLI (--demo and --setup)
 apps/shopify-admin/        Embedded Shopify Admin HTTP server, OAuth/JWT/HMAC auth, and Daylight Ledger UI
 tests/                     Node built-in test suite (node --test)
 ```
 
-## Pricing (Shopify Managed Pricing)
+## Pricing (Shopify App Pricing)
 
-All paid plans include a 7-day free trial:
+Single-store pricing per Shopify store installation, billed natively through Shopify App Pricing:
 
-| Plan | Price | Store Limit |
+| Plan | Price | Scope |
 | --- | --- | --- |
-| Starter | `$19/mo` | 1 store |
-| Pro | `$49/mo` | 5 stores |
-| Agency | `$129/mo` | 25 stores |
+| Free | `$0/mo` | 1 store: read-only dry-run diffs, guardrail rules, and policy configuration (zero live writes) |
+| Pro | `$29/mo` (14-day free trial) | 1 store: everything in Free plus guarded live commits, approval queue, pre-write snapshots, read-back verification, Ed25519 receipts, and 1-click rollback |
 
 ## Configuration
 

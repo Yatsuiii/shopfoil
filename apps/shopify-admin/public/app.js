@@ -3,6 +3,7 @@ const boot = window.__SHOPFOIL_BOOT__ || {};
 const state = {
   overview: null,
   billing: null,
+  billingError: null,
   catalogVariants: [],
   activeTab: "approvals",
   planFilter: "ALL",
@@ -16,6 +17,37 @@ const state = {
   modalReceiptId: null,
   policyBaseline: null,
   policyDirty: false
+};
+
+const DEFAULT_PLANS_FALLBACK = {
+  free: {
+    id: "free",
+    name: "Free",
+    priceUsdMonthly: 0,
+    priceLabel: "$0/mo",
+    trialDays: 0,
+    summary: "1 store / read-only dry-run diffs & policy rules",
+    highlights: [
+      "1 Shopify store",
+      "Read-only dry-run diffs before any write",
+      "Deterministic store guardrail rules & policy config",
+      "Scoped Store MCP API tokens (preview only)"
+    ]
+  },
+  pro: {
+    id: "pro",
+    name: "Pro",
+    priceUsdMonthly: 29,
+    priceLabel: "$29/mo",
+    trialDays: 14,
+    summary: "14-day free trial via Shopify App Pricing",
+    highlights: [
+      "Everything in Free",
+      "Guarded live commits & Shopify Admin approval queue",
+      "Pre-write snapshots & independent GraphQL read-back",
+      "Ed25519 signed receipts & 1-click rollback"
+    ]
+  }
 };
 
 const TAB_TO_PATH = {
@@ -287,7 +319,7 @@ function renderHeaderAndKpis() {
   }
 
   document.getElementById("shop-domain").textContent = ov.shopDomain || boot.shopDomain || "unknown";
-  document.getElementById("api-version").textContent = `GraphQL ${ov.apiVersion || "2026-01"}`;
+  document.getElementById("api-version").textContent = `GraphQL ${ov.apiVersion || "2026-10"}`;
 
   const modePill = document.getElementById("mode-pill");
   const simWrap = document.getElementById("simulate-menu-wrap");
@@ -882,6 +914,8 @@ function renderTokensAndSetup() {
   }
 
   const billing = state.billing;
+  const billingError = state.billingError;
+  const isLive = ov.mode === "live" || billing?.mode === "live";
   const pricingUrl = billing?.pricingUrl || null;
   const activeSubs = Array.isArray(billing?.activeSubscriptions)
     ? billing.activeSubscriptions.filter((s) => s?.status === "ACTIVE")
@@ -893,25 +927,37 @@ function renderTokensAndSetup() {
   if (manageBtn) {
     if (pricingUrl) {
       manageBtn.classList.remove("hidden");
-      manageBtn.textContent = billing?.active ? "Manage billing" : "Choose plan";
+      manageBtn.textContent = billing?.active ? "Manage billing" : "Start 14-day Pro trial";
     } else {
       manageBtn.classList.add("hidden");
     }
   }
 
   if (billingBanner) {
-    if (billing) {
+    if (billingError) {
+      billingBanner.classList.remove("hidden");
+      billingBanner.className = "p-banner p-banner-critical";
+      billingBanner.innerHTML = `
+        <div class="p-banner-body">
+          <strong>Could not load Shopify App Pricing status:</strong> ${escapeHtml(billingError)}
+        </div>
+        <div class="p-banner-actions">
+          <button type="button" class="p-btn p-btn-secondary p-btn-sm" data-action="retry-billing">Retry</button>
+        </div>
+      `;
+    } else if (billing) {
       billingBanner.classList.remove("hidden");
       if (billing.mode === "demo") {
         billingBanner.className = "p-banner p-banner-info";
-        billingBanner.innerHTML = `<div class="p-banner-body"><strong>Sandbox billing preview:</strong> Pro (Demo) active. In live Shopify stores, plans are billed natively through Shopify Managed Pricing with a 7-day free trial.</div>`;
+        billingBanner.innerHTML = `<div class="p-banner-body"><strong>Sandbox billing preview:</strong> Pro (Demo) active. In live Shopify stores, ShopFoil offers a Free dry-run plan ($0/mo) and Pro ($29/mo with a 14-day free trial) via Shopify App Pricing.</div>`;
       } else if (billing.active) {
-        const names = activeSubs.map((s) => s.name).filter(Boolean).join(", ") || "Active subscription";
-        const trialNote = activeSubs.some((s) => Number(s.trialDays) > 0) ? " (includes 7-day free trial)" : "";
+        const names = activeSubs.map((s) => s.name).filter(Boolean).join(", ") || "Pro";
+        const trialDays = activeSubs.reduce((max, s) => Math.max(max, Number(s.trialDays) || 0), 0);
+        const trialNote = trialDays > 0 ? ` (includes ${trialDays}-day free trial)` : "";
         billingBanner.className = "p-banner p-banner-success";
         billingBanner.innerHTML = `
           <div class="p-banner-body">
-            <strong>Active Shopify Managed Pricing plan:</strong> ${escapeHtml(names)}${escapeHtml(trialNote)}.
+            <strong>Active Shopify App Pricing plan:</strong> ${escapeHtml(names)}${escapeHtml(trialNote)}.
           </div>
           ${pricingUrl ? `<div class="p-banner-actions"><button type="button" class="p-btn p-btn-secondary p-btn-sm" data-action="open-pricing">Manage billing</button></div>` : ""}
         `;
@@ -919,9 +965,9 @@ function renderTokensAndSetup() {
         billingBanner.className = "p-banner p-banner-warning";
         billingBanner.innerHTML = `
           <div class="p-banner-body">
-            <strong>No active subscription found.</strong> Start a 7-day free trial in Shopify Managed Pricing to enable ongoing store protection.
+            <strong>Free dry-run plan active.</strong> Start your 14-day Pro trial ($29/mo) to run guarded live commits and 1-click rollbacks.
           </div>
-          ${pricingUrl ? `<div class="p-banner-actions"><button type="button" class="p-btn p-btn-primary p-btn-sm" data-action="open-pricing">Choose plan</button></div>` : ""}
+          ${pricingUrl ? `<div class="p-banner-actions"><button type="button" class="p-btn p-btn-primary p-btn-sm" data-action="open-pricing">Start 14-day Pro trial</button></div>` : ""}
         `;
       }
     } else {
@@ -930,43 +976,112 @@ function renderTokensAndSetup() {
   }
 
   const pricingGrid = document.getElementById("pricing-grid");
-  const plansObj = billing?.plans || ov.pricingPlans || boot.plans || {};
+  const plansObj = billing?.plans || ov.pricingPlans || boot.plans || DEFAULT_PLANS_FALLBACK;
   const planList = Object.values(plansObj);
   if (pricingGrid && planList.length > 0) {
     pricingGrid.innerHTML = planList
       .map((p) => {
         const isPro = p.id === "pro";
-        const isCurrent =
-          billing?.mode === "live" &&
-          activeSubNames.has(String(p.name || "").trim().toLowerCase());
-        const ctaLabel = isCurrent
-          ? "Current plan"
-          : pricingUrl
-            ? "Choose plan (7-day trial)"
-            : "Sandbox preview";
+        const isFree = p.id === "free" || Number(p.priceUsdMonthly) === 0;
+        const isCurrent = isLive
+          ? isFree
+            ? Boolean(billing && !billing.active && !billingError)
+            : Boolean(
+                billing?.active &&
+                  (activeSubNames.size === 0 ||
+                    activeSubNames.has(String(p.name || "").trim().toLowerCase()))
+              )
+          : false;
+
+        let ctaLabel;
+        let ctaDisabled = false;
+        if (isCurrent) {
+          ctaLabel = "Current plan";
+          ctaDisabled = true;
+        } else if (isLive) {
+          if (isFree) {
+            ctaLabel = pricingUrl ? "Manage plan" : "Included";
+            ctaDisabled = !pricingUrl;
+          } else {
+            ctaLabel = pricingUrl ? "Start 14-day Pro trial" : "Billing unavailable";
+            ctaDisabled = !pricingUrl;
+          }
+        } else {
+          ctaLabel = isFree ? "Included in sandbox" : "Sandbox preview";
+          ctaDisabled = isFree;
+        }
+
         const ctaClass = isCurrent
           ? "p-btn p-btn-secondary p-btn-sm"
           : isPro
             ? "p-btn p-btn-primary p-btn-sm"
             : "p-btn p-btn-secondary p-btn-sm";
+
+        const badgeHtml = isCurrent
+          ? `<span class="p-badge p-badge-success">Active</span>`
+          : isPro
+            ? `<span class="p-badge p-badge-info">${escapeHtml(p.trialDays || 14)}-day free trial</span>`
+            : `<span class="p-badge p-badge-neutral">Free</span>`;
+
+        const defaultMeta = isFree
+          ? "Read-only dry-run diffs & policy rules"
+          : `${p.trialDays || 14}-day free trial via Shopify App Pricing`;
+
         return `
           <div class="p-pricing-card ${isPro ? "p-pricing-card-featured" : ""}">
             <div class="p-pricing-top">
               <span class="p-pricing-name">${escapeHtml(p.name)}</span>
-              ${isCurrent ? `<span class="p-badge p-badge-success">Active</span>` : isPro ? `<span class="p-badge p-badge-info">Most popular</span>` : `<span class="p-badge p-badge-neutral">${escapeHtml(p.trialDays)}-day trial</span>`}
+              ${badgeHtml}
             </div>
             <div class="p-pricing-price mono">${escapeHtml(p.priceLabel)}</div>
-            <div class="p-pricing-meta">${escapeHtml(p.summary || `${p.trialDays}-day free trial via Shopify Managed Pricing`)}</div>
+            <div class="p-pricing-meta">${escapeHtml(p.summary || defaultMeta)}</div>
             <ul class="p-pricing-list">
               ${(p.highlights || []).map((h) => `<li>${escapeHtml(h)}</li>`).join("")}
             </ul>
             <div class="p-pricing-footer">
-              <button type="button" class="${ctaClass}" data-action="open-pricing" ${isCurrent ? "disabled" : ""}>${escapeHtml(ctaLabel)}</button>
+              <button type="button" class="${ctaClass}" data-action="open-pricing" ${ctaDisabled ? "disabled" : ""}>${escapeHtml(ctaLabel)}</button>
             </div>
           </div>`;
       })
       .join("");
   }
+}
+
+function renderGlobalBillingBanner() {
+  const banner = document.getElementById("global-billing-banner");
+  const ov = state.overview;
+  if (!banner || !ov) {
+    return;
+  }
+
+  if (state.billingError) {
+    banner.className = "p-banner p-banner-critical";
+    banner.innerHTML = `
+      <div class="p-banner-body">
+        <strong>Could not verify Shopify App Pricing status:</strong> ${escapeHtml(state.billingError)}
+      </div>
+      <div class="p-banner-actions">
+        <button type="button" class="p-btn p-btn-secondary p-btn-sm" data-action="retry-billing">Retry</button>
+      </div>
+    `;
+    banner.classList.remove("hidden");
+    return;
+  }
+
+  if (ov.mode === "live" && !state.billing?.active) {
+    const pricingUrl = state.billing?.pricingUrl || null;
+    banner.className = "p-banner p-banner-warning";
+    banner.innerHTML = `
+      <div class="p-banner-body">
+        <strong>Free dry-run plan active.</strong> Start your 14-day Pro trial ($29/mo) to run guarded live commits and 1-click rollbacks.
+      </div>
+      ${pricingUrl ? `<div class="p-banner-actions"><button type="button" class="p-btn p-btn-primary p-btn-sm" data-action="open-pricing">Start 14-day Pro trial</button></div>` : ""}
+    `;
+    banner.classList.remove("hidden");
+    return;
+  }
+
+  banner.classList.add("hidden");
 }
 
 function openShopifyPricing() {
@@ -975,11 +1090,64 @@ function openShopifyPricing() {
     window.open(pricingUrl, "_top");
     return;
   }
-  showToast("Sandbox mode active: Shopify Managed Pricing opens inside a live Shopify Admin store.", "ok");
+  if (state.overview?.mode === "demo") {
+    showToast("Sandbox mode active: Shopify App Pricing opens inside a live Shopify Admin store.", "ok");
+    return;
+  }
+  showToast("Shopify App Pricing URL is unavailable. Retry billing check or reload the app.", "err");
+}
+
+function handleWriteActionError(res, fallbackMessage) {
+  const code = String(res?.data?.code || "").toUpperCase();
+  if (res?.status === 402 || code === "SUBSCRIPTION_REQUIRED") {
+    if (res?.data?.pricingUrl) {
+      state.billing = {
+        ...(state.billing || { mode: "live" }),
+        active: false,
+        pricingUrl: res.data.pricingUrl
+      };
+      state.billingError = null;
+      renderGlobalBillingBanner();
+      renderTokensAndSetup();
+    }
+    showToast(
+      res?.data?.reason ||
+        res?.data?.error ||
+        "Pro subscription required for live writes and rollbacks. Start your 14-day Pro trial ($29/mo).",
+      "warn"
+    );
+    return;
+  }
+
+  if (res?.status === 409) {
+    if (code === "STALE_PLAN_CONFLICT") {
+      showToast(
+        res?.data?.reason ||
+          res?.data?.error ||
+          "Store state changed since dry-run preview (409 conflict). Re-run preview before committing.",
+        "warn"
+      );
+      return;
+    }
+    if (code === "ROLLBACK_CONFLICT") {
+      showToast(
+        res?.data?.reason ||
+          res?.data?.error ||
+          "Store state changed since commit (409 rollback conflict). Inspect current store values before retrying.",
+        "warn"
+      );
+      return;
+    }
+    showToast(res?.data?.reason || res?.data?.error || fallbackMessage, "warn");
+    return;
+  }
+
+  showToast(res?.data?.reason || res?.data?.error || fallbackMessage, "err");
 }
 
 function renderAll(forcePolicyReset = false) {
   renderHeaderAndKpis();
+  renderGlobalBillingBanner();
   renderPlans();
   renderSnapshots();
   renderPolicyForm(forcePolicyReset);
@@ -998,6 +1166,11 @@ async function refreshData(forcePolicyReset = false) {
   state.overview = res.data;
   if (billingRes.ok && billingRes.data) {
     state.billing = billingRes.data;
+    state.billingError = null;
+  } else {
+    state.billing = null;
+    state.billingError =
+      billingRes.data?.error || `Billing status check failed (HTTP ${billingRes.status})`;
   }
 
   if (state.overview.mode === "demo") {
@@ -1213,7 +1386,10 @@ async function handleActionClick(target) {
       await refreshData();
     } else {
       target.disabled = false;
-      showToast(res.data?.reason || res.data?.error || "Approval failed", "err");
+      handleWriteActionError(res, "Approval failed");
+      if (res.status === 409) {
+        await refreshData();
+      }
     }
     return;
   }
@@ -1233,7 +1409,7 @@ async function handleActionClick(target) {
       await refreshData();
     } else {
       target.disabled = false;
-      showToast(res.data?.reason || res.data?.error || "Commit blocked", "warn");
+      handleWriteActionError(res, "Commit blocked");
       await refreshData();
     }
     return;
@@ -1270,7 +1446,10 @@ async function handleActionClick(target) {
       await refreshData();
     } else {
       target.disabled = false;
-      showToast(res.data?.error || "Rollback failed", "err");
+      handleWriteActionError(res, "Rollback failed");
+      if (res.status === 409) {
+        await refreshData();
+      }
     }
     return;
   }
@@ -1310,6 +1489,15 @@ async function handleActionClick(target) {
 
   if (action === "open-pricing") {
     openShopifyPricing();
+    return;
+  }
+
+  if (action === "retry-billing") {
+    refreshData().then(() => {
+      if (!state.billingError) {
+        showToast("Updated Shopify App Pricing status", "ok");
+      }
+    });
     return;
   }
 

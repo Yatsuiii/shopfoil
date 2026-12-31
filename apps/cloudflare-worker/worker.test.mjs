@@ -6,8 +6,14 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { generateSigningKeyPair, verifyReceipt } from "../../packages/core/index.mjs";
-import { REQUIRED_SCOPES, SHOPIFY_API_VERSION } from "../../packages/shopify-graphql/index.mjs";
+import { createShopFoilEngine, generateSigningKeyPair, verifyReceipt } from "../../packages/core/index.mjs";
+import {
+  REQUIRED_SCOPES,
+  SHOPIFY_API_VERSION,
+  createGraphQLClient,
+  createMockShopifyGraphQL,
+  createShopifyOperationsAdapter,
+} from "../../packages/shopify-graphql/index.mjs";
 import { createD1Store } from "./d1-store.mjs";
 import worker, { createWorkerHandler } from "./worker.mjs";
 
@@ -24,6 +30,7 @@ const TEST_API_SECRET = "shpss_worker_secret_abcdef0123456789";
 function createMockD1Binding() {
   const db = new DatabaseSync(":memory:");
   db.exec(SCHEMA_SQL);
+  let queryCount = 0;
 
   function makePrepared(sql, params = []) {
     return {
@@ -33,6 +40,7 @@ function createMockD1Binding() {
         return makePrepared(sql, nextParams);
       },
       async first(colName) {
+        queryCount += 1;
         const stmt = db.prepare(sql);
         const row = stmt.get(...params);
         if (!row) {
@@ -41,11 +49,13 @@ function createMockD1Binding() {
         return colName ? (row[colName] ?? null) : row;
       },
       async all() {
+        queryCount += 1;
         const stmt = db.prepare(sql);
         const rows = stmt.all(...params);
         return { results: rows, success: true, meta: { rows_read: rows.length } };
       },
       async run() {
+        queryCount += 1;
         const stmt = db.prepare(sql);
         const info = stmt.run(...params);
         return {
@@ -80,8 +90,21 @@ function createMockD1Binding() {
       }
     },
     async exec(sql) {
+      queryCount += 1;
       db.exec(sql);
       return { count: 1, duration: 0 };
+    },
+    getQueryCount() {
+      return queryCount;
+    },
+    resetQueryCount() {
+      queryCount = 0;
+    },
+    rawGet(sql, ...params) {
+      return db.prepare(sql).get(...params);
+    },
+    rawRun(sql, ...params) {
+      return db.prepare(sql).run(...params);
     },
     close() {
       db.close();
@@ -575,7 +598,7 @@ describe("Cloudflare Workers + D1 Deployment Layer", () => {
       for (const [pagePath, expectedRe] of [
         ["/privacy", /350 Sansome St/],
         ["/support", /support@agentreceipts\.tech/],
-        ["/terms", /Shopify Managed Pricing/],
+        ["/terms", /Shopify App Pricing/],
       ]) {
         const res = await liveWorker.fetch(new Request(`${WORKER_ORIGIN}${pagePath}`), {});
         assert.equal(res.status, 200, `${pagePath} must return 200`);
@@ -673,6 +696,270 @@ describe("Cloudflare Workers + D1 Deployment Layer", () => {
       assert.equal(overviewAfterReinstall.status, 200);
       assert.equal(managedExchangeCount, 1);
       assert.equal((await d1Store.getShop(shop)).accessToken, `shpat_managed_${shop}_v1`);
+    } finally {
+      d1.close();
+    }
+  });
+
+  test("5. D1 encryption at rest, atomic execution locks, pre-auth webhook HMAC (0 D1 queries), and uninstall token revocation", async () => {
+    const d1 = createMockD1Binding();
+    const encryptionKey = "shopfoil-test-master-encryption-key-32bytes-min";
+    const shop = "secure-merchant.myshopify.com";
+    const legacyShop = "legacy-plaintext.myshopify.com";
+
+    try {
+      // (a) Encryption at rest: shops accessToken/refreshToken and signing_keys privateKeyPem stored as enc:v1:
+      const encStore = createD1Store(d1, { encryptionKey });
+      await encStore.upsertShop({
+        shopDomain: shop,
+        accessToken: "shpua_secret_access_9911",
+        refreshToken: "shpat_secret_refresh_8822",
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        billingCache: { active: true, activeSubscriptions: [], checkedAt: Date.now() },
+        scope: REQUIRED_SCOPES.join(","),
+      });
+
+      const rawShopRow = d1.rawGet("SELECT data_json FROM shops WHERE shop_domain = ?", shop);
+      assert.ok(rawShopRow && typeof rawShopRow.data_json === "string");
+      assert.match(rawShopRow.data_json, /enc:v1:/);
+      assert.equal(rawShopRow.data_json.includes("shpua_"), false, "Raw D1 shops row must not contain plaintext shpua_");
+      assert.equal(rawShopRow.data_json.includes("shpat_"), false, "Raw D1 shops row must not contain plaintext shpat_");
+
+      const decryptedShop = await encStore.getShop(shop);
+      assert.equal(decryptedShop.accessToken, "shpua_secret_access_9911");
+      assert.equal(decryptedShop.refreshToken, "shpat_secret_refresh_8822");
+
+      const signingKeys = await encStore.getOrCreateSigningKeys(generateSigningKeyPair);
+      assert.match(signingKeys.privateKeyPem, /BEGIN PRIVATE KEY/);
+
+      const rawKeysRow = d1.rawGet("SELECT value_json FROM kv_meta WHERE key = 'signing_keys'");
+      assert.ok(rawKeysRow && typeof rawKeysRow.value_json === "string");
+      assert.match(rawKeysRow.value_json, /enc:v1:/);
+      assert.equal(
+        rawKeysRow.value_json.includes("BEGIN PRIVATE KEY"),
+        false,
+        "Raw D1 kv_meta signing_keys row must not contain plaintext BEGIN PRIVATE KEY",
+      );
+
+      // Reload signing keys through encStore and confirm round-trip decryption matches
+      const reloadedKeys = await encStore.getOrCreateSigningKeys(generateSigningKeyPair);
+      assert.equal(reloadedKeys.keyId, signingKeys.keyId);
+      assert.equal(reloadedKeys.privateKeyPem, signingKeys.privateKeyPem);
+
+      // Legacy plaintext shop row inserted before encryption key enabled still decrypts cleanly
+      const legacyPayload = JSON.stringify({
+        shopDomain: legacyShop,
+        accessToken: "shpat_legacy_plaintext_token",
+        refreshToken: null,
+        scope: REQUIRED_SCOPES.join(","),
+      });
+      d1.rawRun(
+        "INSERT INTO shops (shop_domain, data_json, updated_at) VALUES (?, ?, ?)",
+        legacyShop,
+        legacyPayload,
+        new Date().toISOString(),
+      );
+      const readLegacy = await encStore.getShop(legacyShop);
+      assert.equal(readLegacy.accessToken, "shpat_legacy_plaintext_token");
+
+      // (b) Atomic D1 execution locks: claimPlanForCommit and claimSnapshotForRollback
+      await encStore.savePlan({
+        planId: "pln_lock_race_1",
+        shopDomain: shop,
+        status: "PLANNED",
+        createdAt: new Date().toISOString(),
+      });
+      await encStore.saveSnapshot({
+        snapshotId: "snp_lock_race_1",
+        shopDomain: shop,
+        status: "ACTIVE",
+        createdAt: new Date().toISOString(),
+      });
+
+      const session1 = await encStore.hydrateShopCache(shop);
+      const session2 = await encStore.hydrateShopCache(shop);
+
+      const [planClaim1, planClaim2] = await Promise.all([
+        session1.store.claimPlanForCommit(shop, "pln_lock_race_1"),
+        session2.store.claimPlanForCommit(shop, "pln_lock_race_1"),
+      ]);
+      const planClaimedCount = [planClaim1, planClaim2].filter((c) => c.claimed === true).length;
+      const planRejectedCount = [planClaim1, planClaim2].filter((c) => c.claimed === false).length;
+      assert.equal(planClaimedCount, 1, "Exactly one concurrent caller may claim plan commit lock");
+      assert.equal(planRejectedCount, 1, "Second concurrent caller must receive claimed: false");
+
+      // Release by winner allows subsequent claim
+      const winnerSession = planClaim1.claimed ? session1 : session2;
+      await winnerSession.store.releasePlanLock(shop, "pln_lock_race_1");
+      const planClaimAfterRelease = await session2.store.claimPlanForCommit(shop, "pln_lock_race_1");
+      assert.equal(planClaimAfterRelease.claimed, true);
+      await session2.store.releasePlanLock(shop, "pln_lock_race_1");
+
+      const [snapClaim1, snapClaim2] = await Promise.all([
+        session1.store.claimSnapshotForRollback(shop, "snp_lock_race_1"),
+        session2.store.claimSnapshotForRollback(shop, "snp_lock_race_1"),
+      ]);
+      const snapClaimedCount = [snapClaim1, snapClaim2].filter((c) => c.claimed === true).length;
+      const snapRejectedCount = [snapClaim1, snapClaim2].filter((c) => c.claimed === false).length;
+      assert.equal(snapClaimedCount, 1, "Exactly one concurrent caller may claim snapshot rollback lock");
+      assert.equal(snapRejectedCount, 1, "Second concurrent caller must receive claimed: false");
+
+      const snapWinner = snapClaim1.claimed ? session1 : session2;
+      await snapWinner.store.releaseSnapshotLock(shop, "snp_lock_race_1");
+
+      // End-to-end concurrent commitPlan across two separate hydrated D1 sessions executes exactly 1 GraphQL write
+      const raceMock = createMockShopifyGraphQL();
+      const delayedFetch = async (url, init) => {
+        await new Promise((r) => setTimeout(r, 10));
+        return raceMock.fetchImpl(url, init);
+      };
+      const makeEngineForSession = (hydratedSession) =>
+        createShopFoilEngine({
+          store: hydratedSession.store,
+          signingKeys,
+          adapterFactory(domain) {
+            const client = createGraphQLClient({
+              shopDomain: domain,
+              accessToken: "shpat_race_token",
+              fetchImpl: delayedFetch,
+            });
+            return createShopifyOperationsAdapter(client);
+          },
+        });
+
+      const prepSession = await encStore.hydrateShopCache(shop);
+      const prepEngine = makeEngineForSession(prepSession);
+      const racePlan = await prepEngine.previewPlan({
+        shopDomain: shop,
+        actor: "agent-race",
+        operation: "price_update",
+        inputs: [{ variantId: "gid://shopify/ProductVariant/10011", priceCents: 10100 }],
+      });
+      await prepSession.flush();
+
+      const raceSessionA = await encStore.hydrateShopCache(shop);
+      const raceSessionB = await encStore.hydrateShopCache(shop);
+      const [raceResA, raceResB] = await Promise.all([
+        makeEngineForSession(raceSessionA).commitPlan({
+          shopDomain: shop,
+          planId: racePlan.planId,
+          actor: "worker-a",
+        }),
+        makeEngineForSession(raceSessionB).commitPlan({
+          shopDomain: shop,
+          planId: racePlan.planId,
+          actor: "worker-b",
+        }),
+      ]);
+      await Promise.all([raceSessionA.flush(), raceSessionB.flush()]);
+
+      const committedResults = [raceResA, raceResB].filter((r) => r.committed === true);
+      const rejectedResults = [raceResA, raceResB].filter((r) => r.committed === false);
+      assert.equal(committedResults.length, 1, "Only one concurrent worker may commit a plan");
+      assert.equal(rejectedResults.length, 1, "Second concurrent worker must be rejected");
+      assert.equal(rejectedResults[0].graphqlWritesExecuted, 0);
+      assert.equal(raceMock.getWriteCount(), 1, "Exactly 1 GraphQL write must execute across concurrent workers");
+
+      // (c) Pre-auth webhook HMAC rejection executes ZERO D1 queries
+      const liveWorker = createWorkerHandler({
+        async managedTokenExchangeImpl({ shopDomain }) {
+          return {
+            access_token: `shpua_reinstalled_${shopDomain}`,
+            refresh_token: `shpat_refresh_reinstalled_${shopDomain}`,
+            expires_in: 3600,
+            scope: REQUIRED_SCOPES.join(","),
+          };
+        },
+      });
+      const env = {
+        SHOPFOIL_DB: d1,
+        SHOPIFY_API_KEY: TEST_API_KEY,
+        SHOPIFY_API_SECRET: TEST_API_SECRET,
+        SHOPIFY_APP_URL: WORKER_ORIGIN,
+        SHOPFOIL_ENCRYPTION_KEY: encryptionKey,
+      };
+
+      const badRedactBody = Buffer.from(JSON.stringify({ shop_domain: shop, shop_id: 12345 }), "utf8");
+      d1.resetQueryCount();
+      const badHmacRes = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/webhooks/shop/redact`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Shopify-Hmac-Sha256": signWebhookHmac(badRedactBody, "wrong-secret"),
+          },
+          body: badRedactBody,
+        }),
+        env,
+      );
+      assert.equal(badHmacRes.status, 401);
+      assert.equal(
+        d1.getQueryCount(),
+        0,
+        "Invalid webhook HMAC must return 401 BEFORE executing any D1 query",
+      );
+
+      // (d) app/uninstalled clears tokens, expiresAt, billingCache, sets uninstalledAt, revokes api_tokens; reinstall clears uninstalledAt
+      const mintedToken = await encStore.createApiToken(shop, "agent-before-uninstall");
+      const beforeUninstallOverview = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/api/overview`, {
+          headers: { Authorization: `Bearer ${mintedToken.token}` },
+        }),
+        env,
+      );
+      assert.equal(beforeUninstallOverview.status, 200);
+
+      const uninstallBody = Buffer.from(JSON.stringify({ myshopify_domain: shop }), "utf8");
+      const uninstallRes = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/webhooks/app/uninstalled`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Shopify-Shop-Domain": shop,
+            "X-Shopify-Hmac-Sha256": signWebhookHmac(uninstallBody, TEST_API_SECRET),
+          },
+          body: uninstallBody,
+        }),
+        env,
+      );
+      assert.equal(uninstallRes.status, 200);
+
+      const shopAfterUninstall = await encStore.getShop(shop);
+      assert.equal(shopAfterUninstall.accessToken, null);
+      assert.equal(shopAfterUninstall.refreshToken, null);
+      assert.equal(shopAfterUninstall.expiresAt, null);
+      assert.equal(shopAfterUninstall.billingCache, null);
+      assert.ok(shopAfterUninstall.uninstalledAt, "uninstalledAt must be set on app/uninstalled");
+
+      // Previously valid API token MUST now return 401
+      const tokenAfterUninstall = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/api/overview`, {
+          headers: { Authorization: `Bearer ${mintedToken.token}` },
+        }),
+        env,
+      );
+      assert.equal(tokenAfterUninstall.status, 401);
+
+      // Reinstall via App Bridge JWT saves fresh encrypted tokens and clears uninstalledAt to null
+      const reinstallJwt = makeAppBridgeJwt(shop);
+      const reinstallRes = await liveWorker.fetch(
+        new Request(`${WORKER_ORIGIN}/api/overview`, {
+          headers: { Authorization: `Bearer ${reinstallJwt}` },
+        }),
+        env,
+      );
+      assert.equal(reinstallRes.status, 200);
+
+      const shopAfterReinstall = await encStore.getShop(shop);
+      assert.equal(shopAfterReinstall.accessToken, `shpua_reinstalled_${shop}`);
+      assert.equal(shopAfterReinstall.refreshToken, `shpat_refresh_reinstalled_${shop}`);
+      assert.equal(shopAfterReinstall.uninstalledAt, null, "Reinstall must clear uninstalledAt to null");
+
+      // Confirm freshly saved reinstalled tokens are encrypted in raw SQLite row
+      const rawReinstalledRow = d1.rawGet("SELECT data_json FROM shops WHERE shop_domain = ?", shop);
+      assert.match(rawReinstalledRow.data_json, /enc:v1:/);
+      assert.equal(rawReinstalledRow.data_json.includes("shpua_reinstalled_"), false);
+      assert.equal(rawReinstalledRow.data_json.includes("shpat_refresh_reinstalled_"), false);
     } finally {
       d1.close();
     }

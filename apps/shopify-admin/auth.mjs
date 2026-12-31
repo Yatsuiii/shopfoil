@@ -1,52 +1,37 @@
 import crypto from "node:crypto";
 
 export const PLANS = Object.freeze({
-  starter: Object.freeze({
-    id: "starter",
-    name: "Starter",
-    priceUsdMonthly: 19,
-    priceLabel: "$19/mo",
+  free: Object.freeze({
+    id: "free",
+    name: "Free",
+    priceUsdMonthly: 0,
+    priceLabel: "$0/mo",
     maxStores: 1,
-    trialDays: 7,
-    billingChannel: "Shopify Managed Pricing",
-    summary: "1 store / core guardrails",
+    trialDays: 0,
+    billingChannel: "Shopify App Pricing",
+    summary: "Read-only dry-run diffs & policy rules",
     highlights: Object.freeze([
-      "1 Shopify store",
-      "Core deterministic guardrails & dry-run diffs",
-      "Independent GraphQL read-back verification",
-      "1-click rollback & signed Ed25519 receipts"
+      "Unlimited pre-write dry-run SKU/catalog/discount/content diffs",
+      "Deterministic guardrail policy configuration",
+      "Zero live Shopify writes executed",
+      "Connect Claude Code, Cursor, or Claude Desktop via shopfoil-mcp"
     ])
   }),
   pro: Object.freeze({
     id: "pro",
     name: "Pro",
-    priceUsdMonthly: 49,
-    priceLabel: "$49/mo",
-    maxStores: 5,
-    trialDays: 7,
-    billingChannel: "Shopify Managed Pricing",
-    summary: "Multi-agent tokens & approval queue",
+    priceUsdMonthly: 29,
+    priceLabel: "$29/mo",
+    maxStores: 1,
+    trialDays: 14,
+    billingChannel: "Shopify App Pricing",
+    summary: "Guarded live commits, approvals & 1-click rollback",
     highlights: Object.freeze([
-      "Everything in Starter",
-      "Multi-agent Store MCP API tokens",
+      "Everything in Free",
+      "Unlimited guarded live commits & Store MCP API tokens",
       "Human approval queue in Shopify Admin",
-      "Read-back drift audit & verification ledger"
-    ])
-  }),
-  agency: Object.freeze({
-    id: "agency",
-    name: "Agency",
-    priceUsdMonthly: 129,
-    priceLabel: "$129/mo",
-    maxStores: 25,
-    trialDays: 7,
-    billingChannel: "Shopify Managed Pricing",
-    summary: "Agency rollout & signed ledger exports",
-    highlights: Object.freeze([
-      "Everything in Pro",
-      "Multi-store agency rollout support",
-      "Custom locked tags & collection guardrails",
-      "Exportable Ed25519 signed audit ledger"
+      "Independent GraphQL 2026-10 read-back verification",
+      "1-click snapshot rollback & Ed25519 signed receipts"
     ])
   })
 });
@@ -54,6 +39,7 @@ export const PLANS = Object.freeze({
 const SHOP_DOMAIN_RE = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/;
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const HEX64_RE = /^[0-9a-f]{64}$/i;
+const ENC_V1_PREFIX = "enc:v1:";
 
 export function isValidShopDomain(shopDomain) {
   if (typeof shopDomain !== "string") {
@@ -302,19 +288,20 @@ export function verifyAppBridgeSessionToken(jwtToken, options = {}) {
     return { valid: false, reason: "JWT dest is not a valid myshopify.com domain", shopDomain: null, payload: null };
   }
 
-  if (payload.iss !== undefined) {
-    if (typeof payload.iss !== "string") {
-      return { valid: false, reason: "JWT iss claim must be a string", shopDomain: null, payload: null };
-    }
-    let issUrl;
-    try {
-      issUrl = new URL(payload.iss);
-    } catch {
-      return { valid: false, reason: "JWT iss is not a valid URL", shopDomain: null, payload: null };
-    }
-    if (issUrl.protocol !== "https:" || issUrl.hostname.toLowerCase() !== shopDomain) {
-      return { valid: false, reason: "JWT iss host does not match dest shop", shopDomain: null, payload: null };
-    }
+  if (typeof payload.iss !== "string" || payload.iss.trim().length === 0) {
+    return { valid: false, reason: "JWT missing iss claim", shopDomain: null, payload: null };
+  }
+  let issUrl;
+  try {
+    issUrl = new URL(payload.iss);
+  } catch {
+    return { valid: false, reason: "JWT iss is not a valid URL", shopDomain: null, payload: null };
+  }
+  if (issUrl.protocol !== "https:" || issUrl.hostname.toLowerCase() !== shopDomain) {
+    return { valid: false, reason: "JWT iss host does not match dest shop", shopDomain: null, payload: null };
+  }
+  if (issUrl.pathname !== "/admin" && !issUrl.pathname.startsWith("/admin/")) {
+    return { valid: false, reason: "JWT iss path must be /admin", shopDomain: null, payload: null };
   }
 
   return {
@@ -326,17 +313,10 @@ export function verifyAppBridgeSessionToken(jwtToken, options = {}) {
     sub: payload.sub ?? null,
     aud: payload.aud,
     dest: payload.dest,
-    iss: payload.iss ?? null,
+    iss: payload.iss,
     exp: payload.exp,
     nbf: payload.nbf ?? null
   };
-}
-
-export function buildCspHeader(shopDomain) {
-  if (isValidShopDomain(shopDomain)) {
-    return `frame-ancestors https://${shopDomain.trim().toLowerCase()} https://admin.shopify.com;`;
-  }
-  return "frame-ancestors https://*.myshopify.com https://admin.shopify.com;";
 }
 
 function decodeShopifyHostParam(hostParam) {
@@ -349,7 +329,8 @@ function decodeShopifyHostParam(hostParam) {
   }
   try {
     const normalized = trimmed.replaceAll("-", "+").replaceAll("_", "/");
-    const decoded = Buffer.from(normalized, "base64").toString("utf8").trim();
+    const padLen = (4 - (normalized.length % 4)) % 4;
+    const decoded = Buffer.from(normalized + "=".repeat(padLen), "base64").toString("utf8").trim();
     if (!decoded || /[\r\n\s]/.test(decoded)) {
       return null;
     }
@@ -365,6 +346,126 @@ function decodeShopifyHostParam(hostParam) {
   } catch {
     return null;
   }
+}
+
+function deriveShopDomainFromHostParam(hostParam) {
+  const decodedHostBase = decodeShopifyHostParam(hostParam);
+  if (!decodedHostBase) {
+    return null;
+  }
+  try {
+    const parsed = new URL(decodedHostBase);
+    const hostname = parsed.hostname.toLowerCase();
+    if (isValidShopDomain(hostname)) {
+      return hostname;
+    }
+    if (hostname === "admin.shopify.com") {
+      const match = parsed.pathname.match(/^\/store\/([a-z0-9][a-z0-9-]*)(?:\/|$)/i);
+      if (match) {
+        const derived = `${match[1].toLowerCase()}.myshopify.com`;
+        if (isValidShopDomain(derived)) {
+          return derived;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function buildCspHeader(shopDomain, hostParam) {
+  if (isValidShopDomain(shopDomain)) {
+    return `frame-ancestors https://${shopDomain.trim().toLowerCase()} https://admin.shopify.com;`;
+  }
+  const derivedShop = deriveShopDomainFromHostParam(hostParam);
+  if (derivedShop) {
+    return `frame-ancestors https://${derivedShop} https://admin.shopify.com;`;
+  }
+  return "frame-ancestors 'none';";
+}
+
+function toBase64Url(buf) {
+  return Buffer.from(buf)
+    .toString("base64")
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+}
+
+function fromBase64Url(segment) {
+  if (typeof segment !== "string") {
+    throw new Error("Invalid base64url segment");
+  }
+  if (segment.length === 0) {
+    return Buffer.alloc(0);
+  }
+  if (!BASE64URL_RE.test(segment)) {
+    throw new Error("Invalid base64url encoding");
+  }
+  const normalized = segment.replaceAll("-", "+").replaceAll("_", "/");
+  const padLen = (4 - (normalized.length % 4)) % 4;
+  return Buffer.from(normalized + "=".repeat(padLen), "base64");
+}
+
+function deriveAes256Key(keyMaterial) {
+  if (Buffer.isBuffer(keyMaterial)) {
+    if (keyMaterial.length === 0) {
+      throw new Error("Encryption key material is required");
+    }
+    return crypto.createHash("sha256").update(keyMaterial).digest();
+  }
+  if (typeof keyMaterial !== "string" || keyMaterial.length === 0) {
+    throw new Error("Encryption key material is required");
+  }
+  return crypto.createHash("sha256").update(keyMaterial, "utf8").digest();
+}
+
+export function encryptSecretValue(plaintext, keyMaterial, aad = "") {
+  if (plaintext === null || plaintext === undefined) {
+    return plaintext;
+  }
+  const key = deriveAes256Key(keyMaterial);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from(String(aad || ""), "utf8"));
+  const ciphertext = Buffer.concat([
+    cipher.update(String(plaintext), "utf8"),
+    cipher.final()
+  ]);
+  const tag = cipher.getAuthTag();
+  return `${ENC_V1_PREFIX}${toBase64Url(iv)}.${toBase64Url(tag)}.${toBase64Url(ciphertext)}`;
+}
+
+export function decryptSecretValue(value, keyMaterial, aad = "") {
+  if (!value) {
+    return value;
+  }
+  const str = String(value);
+  if (!str.startsWith(ENC_V1_PREFIX)) {
+    return value;
+  }
+  const key = deriveAes256Key(keyMaterial);
+  const body = str.slice(ENC_V1_PREFIX.length);
+  const parts = body.split(".");
+  if (parts.length !== 3) {
+    throw new Error("Malformed encrypted secret payload");
+  }
+  const [ivB64, tagB64, cipherB64] = parts;
+  const iv = fromBase64Url(ivB64);
+  const tag = fromBase64Url(tagB64);
+  const ciphertext = fromBase64Url(cipherB64);
+  if (iv.length !== 12 || tag.length !== 16) {
+    throw new Error("Invalid AES-256-GCM IV or authentication tag length");
+  }
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAAD(Buffer.from(String(aad || ""), "utf8"));
+  decipher.setAuthTag(tag);
+  const plaintext = Buffer.concat([
+    decipher.update(ciphertext),
+    decipher.final()
+  ]);
+  return plaintext.toString("utf8");
 }
 
 export function buildPostAuthRedirectUrl({ shop, host, shopifyApiKey, demoMode = false }) {

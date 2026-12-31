@@ -583,11 +583,11 @@ test("(f) Ed25519 receipt tamper negative controls fail verification", async () 
   assert.equal(wrongKeyCheck.signatureValid, false);
 });
 
-test("(g) GraphQL-only 2026-01, zero-PCD scopes, throttle_once retry, and runBulkQuery", async () => {
-  assert.equal(SHOPIFY_API_VERSION, "2026-01");
+test("(g) GraphQL-only 2026-10, zero-PCD scopes, throttle_once retry, and runBulkQuery", async () => {
+  assert.equal(SHOPIFY_API_VERSION, "2026-10");
   assert.deepEqual(
     [...REQUIRED_SCOPES],
-    ["write_products", "write_discounts", "write_metaobjects", "write_content"]
+    ["write_products", "write_discounts", "write_content", "write_online_store_navigation"]
   );
   for (const scope of REQUIRED_SCOPES) {
     assert.equal(/orders|customers|themes/i.test(scope), false, `Forbidden scope: ${scope}`);
@@ -597,7 +597,7 @@ test("(g) GraphQL-only 2026-01, zero-PCD scopes, throttle_once retry, and runBul
 
   // REST endpoints must be rejected
   const restRes = await mockShopify.fetchImpl(
-    `https://${SHOP_DOMAIN}/admin/api/2026-01/products.json`,
+    `https://${SHOP_DOMAIN}/admin/api/2026-10/products.json`,
     {
       method: "GET",
       headers: { "X-Shopify-Access-Token": "shpat_test" },
@@ -622,13 +622,13 @@ test("(g) GraphQL-only 2026-01, zero-PCD scopes, throttle_once retry, and runBul
   assert.equal(targets[0].before, 9800);
 
   const stats = client.getStats();
-  assert.equal(stats.apiVersion, "2026-01");
+  assert.equal(stats.apiVersion, "2026-10");
   assert.ok(stats.totalRetries >= 1);
   assert.ok(stats.totalThrottled >= 1);
   assert.ok(stats.totalCostConsumed > 0);
   assert.ok(stats.throttleStatus.currentlyAvailable > 0);
 
-  // runBulkQuery works over GraphQL 2026-01
+  // runBulkQuery works over GraphQL 2026-10
   const bulk = await client.runBulkQuery("{ products { edges { node { id title } } } }");
   assert.equal(bulk.userErrors.length, 0);
   assert.equal(bulk.bulkOperation.status, "CREATED");

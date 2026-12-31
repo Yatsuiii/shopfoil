@@ -1,11 +1,11 @@
-export const SHOPIFY_API_VERSION = "2026-01";
+export const SHOPIFY_API_VERSION = "2026-10";
 
 // Strictly zero Protected Customer Data (PCD) scopes and zero write_themes in v1.
 export const REQUIRED_SCOPES = Object.freeze([
   "write_products",
   "write_discounts",
-  "write_metaobjects",
   "write_content",
+  "write_online_store_navigation",
 ]);
 
 const DEFAULT_MAX_RETRIES = 3;

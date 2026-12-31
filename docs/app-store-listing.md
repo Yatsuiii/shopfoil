@@ -22,29 +22,42 @@ Dry-run diffs, guardrails & 1-click rollback for AI agents
 3. *(74 / 80 chars)*
    `Verify writes via GraphQL read-back, sign receipts & roll back in 1 click.`
 
-## App Details (499 / 500 chars)
+## App Details (473 / 500 chars)
 
 ```text
-ShopFoil adds a safety layer between AI agents (Claude Code, Cursor, Claude Desktop via MCP) and your Shopify Admin. Every agent write starts with a read-only dry-run diff checked against your price floors, drop caps, batch limits, and locked tags. Blocked or unapproved plans execute zero writes. Approved changes capture a pre-write snapshot, verify applied values via independent GraphQL read-back, issue a verifiable Ed25519 receipt, and support 1-click rollback. Uses zero customer data scopes.
+ShopFoil adds a safety layer between AI agents (Claude Code, Cursor, Claude Desktop via MCP) and Shopify Admin. Writes routed through ShopFoil start with a read-only dry-run diff checked against your price floors, drop caps, batch limits, and locked tags. Blocked or unapproved plans execute zero writes. Approved writes snapshot pre-write state, verify applied values via GraphQL read-back, sign an Ed25519 receipt, and support 1-click rollback. Zero customer data scopes.
 ```
 
-## Pricing Tiers (Shopify Managed Pricing, 7-day free trial)
+## Enforcement Boundary
 
-- **Starter** - `$19/month` (7-day free trial)
+- ShopFoil only governs writes routed through ShopFoil MCP or Store MCP API tokens.
+- Direct Shopify Admin edits, CSV imports, Shopify Flow automations, or agents holding separate Shopify Admin credentials bypass ShopFoil.
+
+## Shopify Admin API Contract (v1)
+
+- **API version:** GraphQL Admin API `2026-10` only (zero REST Admin API endpoints).
+- **OAuth scopes (4, zero PCD, zero `write_themes`):**
+  - `write_products`
+  - `write_discounts`
+  - `write_content`
+  - `write_online_store_navigation`
+
+## Pricing Tiers (Shopify App Pricing)
+
+Single-store pricing per Shopify store installation, billed natively through Shopify App Pricing:
+
+- **Free** - `$0/month`
   - 1 Shopify store
-  - Core deterministic guardrails and pre-write dry-run diffs
-  - Independent GraphQL read-back verification
-  - 1-click snapshot rollback and Ed25519 receipts
-- **Pro** - `$49/month` (7-day free trial)
-  - Everything in Starter
-  - Multi-agent Store MCP API tokens
-  - Human approval queue in Shopify Admin
-  - Read-back drift audit and signed execution history
-- **Agency** - `$129/month` (7-day free trial)
-  - Everything in Pro
-  - Multi-store agency rollout support
-  - Custom locked tags and collection guardrails
-  - Exportable Ed25519 signed audit ledger
+  - Read-only dry-run diffs before any write
+  - Deterministic guardrail rules and policy configuration
+  - Scoped Store MCP API tokens (dry-run previews only; zero live writes)
+- **Pro** - `$29/month` (14-day free trial)
+  - 1 Shopify store
+  - Everything in Free
+  - Guarded live commits and Shopify Admin human approval queue
+  - Pre-write snapshots and independent GraphQL read-back verification
+  - Ed25519 signed execution and rollback receipts
+  - 1-click snapshot rollback
 
 ## Listing URLs
 
@@ -58,20 +71,22 @@ ShopFoil adds a safety layer between AI agents (Claude Code, Cursor, Claude Desk
 
 ```text
 TEST CREDENTIALS & PREREQUISITES
-- No external account or separate login is required. ShopFoil embeds directly inside Shopify Admin using Shopify Managed Installation, App Bridge session tokens, and Shopify Managed Pricing.
+- No external account or separate login is required. ShopFoil embeds directly inside Shopify Admin using Shopify Managed Installation, App Bridge session tokens, and Shopify App Pricing.
 - Ensure the development store has at least 2 products with variants priced above $10.00 (optional: add tag "vip-locked" to 1 product to test locked-tag blocking).
 
 STEP-BY-STEP REVIEWER VERIFICATION
 1. Install and Embedded Load
    - Install ShopFoil on the development store and open it inside Shopify Admin.
-   - Confirm the embedded UI loads inside Shopify Admin with the store myshopify.com domain in the header and "Live" + "GraphQL 2026-01" badges.
+   - Confirm the embedded UI loads inside Shopify Admin with the store myshopify.com domain in the header and "Live" + "GraphQL 2026-10" badges.
+   - Confirm the top-level banner shows the Free dry-run plan status with a "Start 14-day Pro trial" action before a subscription is activated.
 
-2. Billing / Shopify Managed Pricing
-   - Open the "Connect Claude Code / Cursor" tab and click "Choose plan" or "Manage billing" to open the Shopify Managed Pricing page.
-   - Approve a test subscription (Starter $19/mo, Pro $49/mo, or Agency $129/mo, each with a 7-day free trial) and return to ShopFoil to confirm the active plan status banner.
+2. Billing / Shopify App Pricing
+   - Click "Start 14-day Pro trial" in the banner (or open "Connect Claude Code / Cursor" -> Shopify App Pricing) to open the Shopify App Pricing page.
+   - Approve the test Pro subscription ($29/mo with a 14-day free trial) and return to ShopFoil to confirm the active plan status banner.
 
 3. Configure Store Guardrails
    - Open the "Store Guardrails" tab.
+   - Confirm the Enforcement boundary callout clearly states that ShopFoil only governs writes routed through ShopFoil MCP or API tokens.
    - Review default rules (Max price drop: 20%, Minimum price floor: $1.00, Approval price drop threshold: 10%, Protected tags: vip-locked, map-enforced, do-not-discount).
    - Edit a threshold (for example, change Max price drop to 25%), click "Save" on the contextual Save Bar, reload, and confirm persistence.
 
@@ -93,5 +108,5 @@ STEP-BY-STEP REVIEWER VERIFICATION
 
 7. Token Revocation and Uninstall
    - In "Connect Claude Code / Cursor", click "Revoke" on the test token and confirm subsequent API calls with that token return HTTP 401.
-   - Uninstall the app; confirm POST /webhooks/app/uninstalled clears the stored offline token and compliance webhooks (/webhooks/customers/data_request, /webhooks/customers/redact, /webhooks/shop/redact) enforce HMAC-SHA256 verification and purge store data on shop/redact.
+   - Uninstall the app; confirm POST /webhooks/app/uninstalled clears stored tokens, revokes all active Store MCP API tokens, and compliance webhooks (/webhooks/customers/data_request, /webhooks/customers/redact, /webhooks/shop/redact) enforce HMAC-SHA256 verification and purge store data on shop/redact.
 ```

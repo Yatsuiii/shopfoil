@@ -100,6 +100,7 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
       store,
       mockShopify,
       signingKeys,
+      bypassBillingForTests: true,
       config: {
         demoMode: false,
         shopifyApiKey: TEST_API_KEY,
@@ -117,13 +118,13 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
     }
   });
 
-  test("1. GET /health returns 2026-01 GraphQL config with zero PCD scopes and zero write_themes", async () => {
+  test("1. GET /health returns 2026-10 GraphQL config with zero PCD scopes and zero write_themes", async () => {
     const res = await fetch(`${baseUrl}/health`);
     assert.equal(res.status, 200);
     const body = await res.json();
 
     assert.equal(body.ok, true);
-    assert.equal(body.apiVersion, "2026-01");
+    assert.equal(body.apiVersion, "2026-10");
     assert.equal(body.apiVersion, SHOPIFY_API_VERSION);
     assert.deepEqual(body.scopes, REQUIRED_SCOPES);
 
@@ -165,13 +166,16 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
     assert.match(html, /Store Guardrails/);
     assert.match(html, /Connect Claude Code \/ Cursor/);
     assert.match(html, /cdn\.shopify\.com\/shopifycloud\/app-bridge\.js/);
+    assert.match(html, /cdn\.shopify\.com\/shopifycloud\/polaris\.js/);
+    assert.match(html, /<s-app-nav>/);
+    assert.equal(html.includes("<ui-nav-menu"), false, "Deprecated <ui-nav-menu> must not be present");
 
-    // Negative control: invalid/injection shop parameter falls back safely
+    // Negative control: invalid/injection shop parameter falls back to strict frame-ancestors 'none'
     const badShopRes = await fetch(`${baseUrl}/?shop=${encodeURIComponent("evil.com; script-src *")}`);
     assert.equal(badShopRes.status, 200);
     assert.equal(
       badShopRes.headers.get("content-security-policy"),
-      "frame-ancestors https://*.myshopify.com https://admin.shopify.com;"
+      "frame-ancestors 'none';"
     );
   });
 
@@ -704,7 +708,7 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
       assert.equal(persistedShop.scope, REQUIRED_SCOPES.join(","));
       assert.ok(typeof persistedShop.installedAt === "string" && persistedShop.installedAt.length > 0);
 
-      // (b) Live GET /api/billing reuses persisted offline token and queries GraphQL 2026-01
+      // (b) Live GET /api/billing reuses persisted offline token and queries GraphQL 2026-10
       const billingRes = await fetch(`${startedManaged.url}/api/billing`, {
         headers: { Authorization: `Bearer ${freshJwt}` }
       });
@@ -723,7 +727,9 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
         billing.pricingUrl,
         "https://admin.shopify.com/store/northwind-goods/charges/shopfoil/pricing_plans"
       );
-      assert.equal(billing.plans.pro.priceUsdMonthly, 49);
+      assert.equal(billing.plans.free.priceUsdMonthly, 0);
+      assert.equal(billing.plans.pro.priceUsdMonthly, 29);
+      assert.equal(billing.plans.pro.billingChannel, "Shopify App Pricing");
 
       assert.equal(billingGraphqlCalls.length, 1);
       assert.equal(
@@ -750,7 +756,8 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
         { name: "Pro (Demo)", status: "ACTIVE", test: true }
       ]);
       assert.equal(demoBilling.pricingUrl, null);
-      assert.equal(demoBilling.plans.starter.priceUsdMonthly, 19);
+      assert.equal(demoBilling.plans.free.priceUsdMonthly, 0);
+      assert.equal(demoBilling.plans.pro.priceUsdMonthly, 29);
     } finally {
       await managedServer.close();
       await demoServer.close();
@@ -762,7 +769,7 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
     const publicChecks = [
       { path: "/privacy", mustContain: [/Privacy Policy/, /support@agentreceipts\.tech/, /350 Sansome St/, /shop\/redact/] },
       { path: "/support", mustContain: [/Support &amp; Setup Guide|Support & Setup Guide/, /support@agentreceipts\.tech/, /\/privacy/, /\/terms/] },
-      { path: "/terms", mustContain: [/Terms of Service/, /Shopify Managed Pricing/, /MIT License/] }
+      { path: "/terms", mustContain: [/Terms of Service/, /Shopify App Pricing/, /MIT License/] }
     ];
     for (const check of publicChecks) {
       const res = await fetch(`${baseUrl}${check.path}`);
@@ -775,7 +782,7 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
       }
     }
 
-    // App Bridge <ui-nav-menu> path routes serve embedded index.html with frame-ancestors CSP
+    // App Bridge <s-app-nav> path routes serve embedded index.html with frame-ancestors CSP
     for (const uiPath of ["/snapshots", "/policy", "/connect"]) {
       const res = await fetch(`${baseUrl}${uiPath}?shop=${encodeURIComponent(TEST_SHOP)}`);
       assert.equal(res.status, 200, `${uiPath} must serve embedded UI`);
@@ -785,10 +792,12 @@ describe("Shopify Admin App Compliance, Auth, Webhooks, and Remote MCP E2E", () 
         `frame-ancestors https://${TEST_SHOP} https://admin.shopify.com;`
       );
       const html = await res.text();
+      assert.match(html, /<s-app-nav>/);
       assert.match(html, /href="\/snapshots"/);
       assert.match(html, /href="\/policy"/);
       assert.match(html, /href="\/connect"/);
       assert.match(html, /cdn\.shopify\.com\/shopifycloud\/app-bridge\.js/);
+      assert.match(html, /cdn\.shopify\.com\/shopifycloud\/polaris\.js/);
     }
 
     // POST /webhooks/app/uninstalled enforces HMAC (401 without retry header) and clears accessToken immediately

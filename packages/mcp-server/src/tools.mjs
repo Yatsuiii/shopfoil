@@ -42,52 +42,13 @@ export const TOOL_DEFINITIONS = [
                 type: "string",
                 description: "Shopify ProductVariant GID (e.g. gid://shopify/ProductVariant/1001)."
               },
-              sku: {
-                type: "string",
-                description: "Variant SKU if variant_id is not supplied."
-              },
               price_cents: {
                 type: "integer",
                 description: "Target variant price in integer cents (e.g. 2999 for $29.99)."
-              },
-              compare_at_price_cents: {
-                type: "integer",
-                description: "Optional compare-at price in integer cents."
-              },
-              percent_change: {
-                type: "number",
-                description: "Optional relative percent change (negative for price drop, e.g. -15)."
               }
-            }
+            },
+            required: ["variant_id", "price_cents"]
           }
-        },
-        percent_change: {
-          type: "number",
-          description:
-            "Batch percent change to apply across matched variants (e.g. -15 for a 15% drop, 5 for a 5% increase)."
-        },
-        variant_ids: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional variant GIDs to target when using batch percent_change."
-        },
-        product_ids: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional product GIDs to target when using batch percent_change."
-        },
-        skus: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional SKUs to target when using batch percent_change."
-        },
-        tag: {
-          type: "string",
-          description: "Optional product tag filter when using batch percent_change."
-        },
-        collection_handle: {
-          type: "string",
-          description: "Optional collection handle filter when using batch percent_change."
         },
         reason: {
           type: "string",
@@ -101,7 +62,8 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           description: "Optional Shopify store domain override."
         }
-      }
+      },
+      required: ["updates"]
     },
     annotations: {
       readOnlyHint: true,
@@ -127,28 +89,15 @@ export const TOOL_DEFINITIONS = [
                 description: "Shopify Product GID (e.g. gid://shopify/Product/101)."
               },
               title: { type: "string", description: "Updated product title." },
-              description_html: { type: "string", description: "Updated product description HTML." },
               status: {
                 type: "string",
                 enum: ["ACTIVE", "DRAFT", "ARCHIVED"],
                 description: "Target product status."
               },
-              vendor: { type: "string", description: "Updated product vendor." },
-              product_type: { type: "string", description: "Updated product type." },
               tags: {
                 type: "array",
                 items: { type: "string" },
                 description: "Complete replacement tag list."
-              },
-              add_tags: {
-                type: "array",
-                items: { type: "string" },
-                description: "Tags to append to existing product tags."
-              },
-              remove_tags: {
-                type: "array",
-                items: { type: "string" },
-                description: "Tags to remove from existing product tags."
               },
               metafields: {
                 type: "array",
@@ -192,13 +141,13 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: "shopfoil_preview_discount_plan",
-    description: `Preview creating or updating a Shopify basic discount code against store discount caps and guardrails. ${PREVIEW_NOTICE}`,
+    description: `Preview creating, updating, or deactivating a Shopify basic percentage discount code against store discount caps and guardrails. ${PREVIEW_NOTICE}`,
     inputSchema: {
       type: "object",
       properties: {
         discount_id: {
           type: "string",
-          description: "Optional existing discount GID to update. Omit to create a new discount code."
+          description: "Optional existing discount GID to update or deactivate. Omit to create a new discount code."
         },
         code: {
           type: "string",
@@ -212,10 +161,6 @@ export const TOOL_DEFINITIONS = [
           type: "number",
           description: "Discount percentage off (0 to 100, e.g. 15 for 15% off)."
         },
-        amount_cents: {
-          type: "integer",
-          description: "Optional fixed-amount discount in integer cents."
-        },
         starts_at: {
           type: "string",
           description: "Optional ISO-8601 start timestamp."
@@ -224,18 +169,25 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           description: "Optional ISO-8601 end timestamp."
         },
-        usage_limit: {
-          type: "integer",
-          description: "Optional maximum total redemption count."
-        },
-        applies_once_per_customer: {
+        deactivate: {
           type: "boolean",
-          description: "Whether each customer can use the code only once."
+          description: "Set true to deactivate an existing discount code."
         },
         discounts: {
           type: "array",
           description: "Optional batch list of discount definitions.",
-          items: { type: "object" }
+          items: {
+            type: "object",
+            properties: {
+              discount_id: { type: "string" },
+              code: { type: "string" },
+              title: { type: "string" },
+              percentage: { type: "number" },
+              starts_at: { type: "string" },
+              ends_at: { type: "string" },
+              deactivate: { type: "boolean" }
+            }
+          }
         },
         reason: {
           type: "string",
@@ -260,7 +212,7 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: "shopfoil_preview_content_patch",
-    description: `Preview Shopify storefront page edits or URL redirect creations against guardrails. ${PREVIEW_NOTICE}`,
+    description: `Preview Shopify storefront page edits or URL redirect changes against guardrails. ${PREVIEW_NOTICE}`,
     inputSchema: {
       type: "object",
       properties: {
@@ -271,11 +223,10 @@ export const TOOL_DEFINITIONS = [
             type: "object",
             properties: {
               page_id: { type: "string", description: "Shopify Page GID." },
-              handle: { type: "string", description: "Optional page handle." },
               title: { type: "string", description: "Updated page title." },
-              body_html: { type: "string", description: "Updated page HTML body." },
-              is_published: { type: "boolean", description: "Whether the page is published." }
-            }
+              body_html: { type: "string", description: "Updated page HTML body." }
+            },
+            required: ["page_id"]
           }
         },
         redirects: {
@@ -284,10 +235,11 @@ export const TOOL_DEFINITIONS = [
           items: {
             type: "object",
             properties: {
+              redirect_id: { type: "string", description: "Optional existing Shopify UrlRedirect GID." },
               path: { type: "string", description: "Source storefront path (e.g. /old-sale)." },
-              target: { type: "string", description: "Destination path or URL (e.g. /collections/spring)." }
-            },
-            required: ["path", "target"]
+              target: { type: "string", description: "Destination path or URL (e.g. /collections/spring)." },
+              delete: { type: "boolean", description: "Set true to delete an existing redirect." }
+            }
           }
         },
         reason: {
@@ -314,17 +266,13 @@ export const TOOL_DEFINITIONS = [
   {
     name: "shopfoil_commit_plan",
     description:
-      "Commit a previously previewed ShopFoil plan to Shopify Admin GraphQL. Captures an immutable pre-write snapshot, executes GraphQL mutations, independently reads back affected entities to catch silent drift, and returns a signed Ed25519 receipt. Automatically refuses DENIED plans and unapproved PENDING_APPROVAL plans with zero Shopify writes.",
+      "Commit a previously previewed ShopFoil plan to Shopify Admin GraphQL. Captures an immutable pre-write snapshot, executes GraphQL mutations, independently reads back affected entities to catch silent drift, and returns a signed Ed25519 receipt. Automatically refuses DENIED plans and unapproved PENDING_APPROVAL plans with zero Shopify writes; human approval must happen in Shopify Admin.",
     inputSchema: {
       type: "object",
       properties: {
         plan_id: {
           type: "string",
           description: "The plan_id returned by a shopfoil_preview_* tool."
-        },
-        approved_by: {
-          type: "string",
-          description: "Optional human approver identity when committing a human-approved plan."
         },
         actor: {
           type: "string",
@@ -347,13 +295,17 @@ export const TOOL_DEFINITIONS = [
   {
     name: "shopfoil_rollback_snapshot",
     description:
-      "Restore Shopify entities to the exact pre-write state stored in a ShopFoil snapshot, independently verify restored values via GraphQL read-back, and sign an Ed25519 rollback receipt.",
+      "Restore Shopify entities to the exact pre-write state stored in a ShopFoil snapshot, independently verify restored values via GraphQL read-back, and sign an Ed25519 rollback receipt. Refuses rollback if live Shopify state changed since commit unless force is explicitly set to true.",
     inputSchema: {
       type: "object",
       properties: {
         snapshot_id: {
           type: "string",
           description: "The snapshot_id captured when a plan was committed."
+        },
+        force: {
+          type: "boolean",
+          description: "Optional override to force rollback even if live Shopify state changed since commit. Defaults to false."
         },
         actor: {
           type: "string",
@@ -908,12 +860,10 @@ export async function executeTool(backend, toolName, rawArgs = {}) {
       if (!planId || typeof planId !== "string") {
         return buildToolError("shopfoil_commit_plan requires a string plan_id.");
       }
-      const approvedBy = pick(args, "approved_by", "approvedBy");
       const result = await backend.commitPlan({
         shopDomain,
         planId,
-        actor,
-        approvedBy
+        actor
       });
       const payload = {
         ...result,
@@ -934,10 +884,12 @@ export async function executeTool(backend, toolName, rawArgs = {}) {
       if (!snapshotId || typeof snapshotId !== "string") {
         return buildToolError("shopfoil_rollback_snapshot requires a string snapshot_id.");
       }
+      const force = Boolean(pick(args, "force"));
       const result = await backend.rollbackSnapshot({
         shopDomain,
         snapshotId,
-        actor
+        actor,
+        force
       });
       const payload = {
         ...result,
@@ -1117,25 +1069,27 @@ export function createLocalBackend(options = {}) {
       });
     },
 
-    async rollbackSnapshot({ shopDomain, snapshotId, actor = DEFAULT_ACTOR }) {
+    async rollbackSnapshot({ shopDomain, snapshotId, actor = DEFAULT_ACTOR, force = false }) {
       const { engine } = await ensureContext();
       const domain = resolveShop(shopDomain);
       return engine.rollbackSnapshot({
         shopDomain: domain,
         snapshotId,
-        actor
+        actor,
+        force: Boolean(force)
       });
     },
 
-    async verifyReceipt({ receipt, receiptId, publicKeyPem } = {}) {
+    async verifyReceipt({ shopDomain, receipt, receiptId, publicKeyPem } = {}) {
       const { engine, store, core } = await ensureContext();
+      const domain = resolveShop(shopDomain);
       let targetReceipt = receipt;
 
       if (!targetReceipt && receiptId) {
         if (!store || typeof store.getReceipt !== "function") {
           throw new Error("Local store does not support receipt lookup by receipt_id.");
         }
-        const stored = await store.getReceipt(receiptId);
+        const stored = await store.getReceipt(receiptId, domain);
         if (!stored) {
           throw new Error(`Receipt not found: ${receiptId}`);
         }
@@ -1229,7 +1183,12 @@ export function createRemoteBackend({ baseUrl, token, shopDomain, fetchImpl = gl
     }
 
     if (!response.ok) {
-      if (allowPolicyRefusal && parsed && typeof parsed === "object" && parsed.committed === false) {
+      if (
+        allowPolicyRefusal &&
+        parsed &&
+        typeof parsed === "object" &&
+        (parsed.committed === false || parsed.rolledBack === false)
+      ) {
         return parsed;
       }
       const errMessage =
@@ -1287,13 +1246,15 @@ export function createRemoteBackend({ baseUrl, token, shopDomain, fetchImpl = gl
       });
     },
 
-    async rollbackSnapshot({ shopDomain: overrideShop, snapshotId, actor = DEFAULT_ACTOR }) {
+    async rollbackSnapshot({ shopDomain: overrideShop, snapshotId, actor = DEFAULT_ACTOR, force = false }) {
       return apiRequest("POST", `/api/snapshots/${encodeURIComponent(snapshotId)}/rollback`, {
         shop: overrideShop,
+        allowPolicyRefusal: true,
         body: {
           shopDomain: overrideShop ?? shopDomain,
           snapshotId,
-          actor
+          actor,
+          ...(force ? { force: true } : {})
         }
       });
     },

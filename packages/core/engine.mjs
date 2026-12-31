@@ -31,6 +31,418 @@ function resolveWriteCount(applyResult, fallbackCount) {
   return fallbackCount;
 }
 
+function normalizeTagList(tags) {
+  if (Array.isArray(tags)) {
+    return [...new Set(tags.map((t) => String(t).trim()).filter(Boolean))].sort();
+  }
+  if (typeof tags === "string") {
+    return [...new Set(tags.split(",").map((t) => t.trim()).filter(Boolean))].sort();
+  }
+  return [];
+}
+
+function tagSetsEqual(a, b) {
+  const left = normalizeTagList(a);
+  const right = normalizeTagList(b);
+  if (left.length !== right.length) {
+    return false;
+  }
+  return left.every((val, idx) => val === right[idx]);
+}
+
+function normalizePath(rawPath) {
+  const trimmed = String(rawPath ?? "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+}
+
+function parseMetafieldChangeParts(change) {
+  const namespace =
+    change.meta?.namespace ??
+    change.namespace ??
+    (typeof change.field === "string" && change.field.startsWith("metafield:")
+      ? change.field.slice("metafield:".length).split(".")[0]
+      : null);
+  const key =
+    change.meta?.key ??
+    change.key ??
+    (typeof change.field === "string" && change.field.startsWith("metafield:")
+      ? change.field.slice("metafield:".length).split(".").slice(1).join(".")
+      : null);
+  return { namespace, key };
+}
+
+function findMatchingSnapshotEntity(snapshotEntities, change) {
+  if (!Array.isArray(snapshotEntities) || !change) {
+    return null;
+  }
+  if (change.entityType === "metafield") {
+    const { namespace, key } = parseMetafieldChangeParts(change);
+    return (
+      snapshotEntities.find(
+        (e) =>
+          e.entityType === "metafield" &&
+          e.parentId === change.parentId &&
+          e.namespace === namespace &&
+          e.key === key,
+      ) ??
+      snapshotEntities.find((e) => e.entityType === "metafield" && e.entityId === change.entityId) ??
+      null
+    );
+  }
+  if (change.entityType === "discount") {
+    const codeLower = change.meta?.code ? String(change.meta.code).trim().toLowerCase() : null;
+    return (
+      snapshotEntities.find(
+        (e) =>
+          e.entityType === "discount" &&
+          (e.entityId === change.entityId ||
+            (codeLower && e.code && String(e.code).trim().toLowerCase() === codeLower)),
+      ) ?? null
+    );
+  }
+  if (change.entityType === "redirect") {
+    const normPath = change.meta?.path ? normalizePath(change.meta.path) : null;
+    return (
+      snapshotEntities.find(
+        (e) =>
+          e.entityType === "redirect" &&
+          (e.entityId === change.entityId ||
+            (normPath && e.path && normalizePath(e.path) === normPath)),
+      ) ?? null
+    );
+  }
+  return (
+    snapshotEntities.find(
+      (e) => e.entityType === change.entityType && e.entityId === change.entityId,
+    ) ?? null
+  );
+}
+
+function checkPreCommitCas(changes, snapshotEntities) {
+  const mismatches = [];
+  if (!Array.isArray(changes) || changes.length === 0) {
+    return mismatches;
+  }
+  if (!Array.isArray(snapshotEntities) || snapshotEntities.length === 0) {
+    return mismatches;
+  }
+
+  for (const change of changes) {
+    const entity = findMatchingSnapshotEntity(snapshotEntities, change);
+    if (!entity) {
+      if (change.before !== null && change.before !== undefined) {
+        mismatches.push({
+          entityId: change.entityId,
+          field: change.field,
+          expected: change.before,
+          actual: null,
+        });
+      }
+      continue;
+    }
+
+    if (change.entityType === "variant") {
+      const liveVal =
+        change.field === "priceCents"
+          ? entity.before?.priceCents
+          : change.field === "price"
+            ? entity.before?.price
+            : entity.before?.[change.field];
+      if (liveVal !== change.before) {
+        mismatches.push({
+          entityId: change.entityId,
+          field: change.field,
+          expected: change.before,
+          actual: liveVal ?? null,
+        });
+      }
+    } else if (change.entityType === "product") {
+      const liveVal = entity.before?.[change.field];
+      const equal =
+        change.field === "tags"
+          ? tagSetsEqual(liveVal, change.before)
+          : liveVal === change.before;
+      if (!equal) {
+        mismatches.push({
+          entityId: change.entityId,
+          field: change.field,
+          expected: change.before,
+          actual: liveVal ?? null,
+        });
+      }
+    } else if (change.entityType === "metafield") {
+      const liveVal = entity.existed ? (entity.before?.value ?? null) : null;
+      if (liveVal !== change.before) {
+        mismatches.push({
+          entityId: change.entityId,
+          field: change.field,
+          expected: change.before,
+          actual: liveVal,
+        });
+      }
+    } else if (change.entityType === "discount") {
+      const action = change.meta?.action ?? (change.before === null ? "create" : "update");
+      if (action === "create") {
+        if (entity.existed) {
+          mismatches.push({
+            entityId: change.entityId,
+            field: change.field,
+            expected: null,
+            actual: entity.before?.percentage ?? entity.before?.status ?? "EXISTS",
+          });
+        }
+      } else if (change.field === "status") {
+        const liveStatus = entity.existed ? (entity.before?.status ?? null) : null;
+        if (liveStatus !== change.before) {
+          mismatches.push({
+            entityId: change.entityId,
+            field: "status",
+            expected: change.before,
+            actual: liveStatus,
+          });
+        }
+      } else {
+        const livePct = entity.existed ? (entity.before?.percentage ?? null) : null;
+        if (livePct !== change.before) {
+          mismatches.push({
+            entityId: change.entityId,
+            field: change.field,
+            expected: change.before,
+            actual: livePct,
+          });
+        }
+        if (
+          change.meta?.beforeTitle !== undefined &&
+          entity.existed &&
+          entity.before?.title !== change.meta.beforeTitle
+        ) {
+          mismatches.push({
+            entityId: change.entityId,
+            field: "title",
+            expected: change.meta.beforeTitle,
+            actual: entity.before?.title ?? null,
+          });
+        }
+        if (
+          change.meta?.beforeStatus !== undefined &&
+          entity.existed &&
+          entity.before?.status !== change.meta.beforeStatus
+        ) {
+          mismatches.push({
+            entityId: change.entityId,
+            field: "status",
+            expected: change.meta.beforeStatus,
+            actual: entity.before?.status ?? null,
+          });
+        }
+      }
+    } else if (change.entityType === "page") {
+      const liveVal = entity.before?.[change.field];
+      if (liveVal !== change.before) {
+        mismatches.push({
+          entityId: change.entityId,
+          field: change.field,
+          expected: change.before,
+          actual: liveVal ?? null,
+        });
+      }
+    } else if (change.entityType === "redirect") {
+      const action =
+        change.meta?.action ??
+        (change.after === "DELETE"
+          ? "delete"
+          : change.before === null
+            ? "create"
+            : "update");
+      if (action === "create") {
+        if (entity.existed) {
+          mismatches.push({
+            entityId: change.entityId,
+            field: change.field,
+            expected: null,
+            actual: entity.before?.target ?? "EXISTS",
+          });
+        }
+      } else {
+        const liveTarget = entity.existed ? (entity.before?.target ?? null) : null;
+        if (liveTarget !== change.before) {
+          mismatches.push({
+            entityId: change.entityId,
+            field: change.field,
+            expected: change.before,
+            actual: liveTarget,
+          });
+        }
+      }
+    } else if (entity.before && Object.prototype.hasOwnProperty.call(entity.before, change.field)) {
+      const liveVal = entity.before[change.field];
+      if (liveVal !== change.before) {
+        mismatches.push({
+          entityId: change.entityId,
+          field: change.field,
+          expected: change.before,
+          actual: liveVal ?? null,
+        });
+      }
+    }
+  }
+
+  return mismatches;
+}
+
+function enrichDiffWithLiveTagsAndCollections(diff, snapshotEntities) {
+  const changes = Array.isArray(diff?.changes) ? diff.changes : [];
+  const enrichedChanges = changes.map((change) => {
+    const entity = findMatchingSnapshotEntity(snapshotEntities, change);
+    if (!entity) {
+      return change;
+    }
+    return {
+      ...change,
+      tags: Array.isArray(entity.tags) ? [...entity.tags] : change.tags,
+      collectionHandles: Array.isArray(entity.collectionHandles)
+        ? [...entity.collectionHandles]
+        : change.collectionHandles,
+    };
+  });
+  return {
+    ...diff,
+    changes: enrichedChanges,
+  };
+}
+
+function enrichSnapshotWithMutatedMetadata(snapshotEntities, changes) {
+  const mutatedFieldsByEntity = {};
+  const expectedAfterList = [];
+
+  for (const change of changes) {
+    const key = `${change.entityType}:${change.entityId}`;
+    if (!mutatedFieldsByEntity[key]) {
+      mutatedFieldsByEntity[key] = [];
+    }
+    if (change.field && !mutatedFieldsByEntity[key].includes(change.field)) {
+      mutatedFieldsByEntity[key].push(change.field);
+    }
+    expectedAfterList.push({
+      entityType: change.entityType,
+      entityId: change.entityId,
+      field: change.field,
+      after: change.after,
+    });
+  }
+
+  const enrichedEntities = snapshotEntities.map((entity) => {
+    const matchingChanges = changes.filter((ch) => {
+      if (entity.entityType !== ch.entityType) {
+        return false;
+      }
+      if (entity.entityType === "metafield") {
+        const { namespace, key } = parseMetafieldChangeParts(ch);
+        return (
+          entity.parentId === ch.parentId &&
+          entity.namespace === namespace &&
+          entity.key === key
+        );
+      }
+      if (entity.entityType === "discount") {
+        const codeLower = ch.meta?.code ? String(ch.meta.code).trim().toLowerCase() : null;
+        return (
+          entity.entityId === ch.entityId ||
+          (codeLower && entity.code && String(entity.code).trim().toLowerCase() === codeLower)
+        );
+      }
+      if (entity.entityType === "redirect") {
+        const normPath = ch.meta?.path ? normalizePath(ch.meta.path) : null;
+        return (
+          entity.entityId === ch.entityId ||
+          (normPath && entity.path && normalizePath(entity.path) === normPath)
+        );
+      }
+      return entity.entityId === ch.entityId;
+    });
+
+    const existingFields = Array.isArray(entity.mutatedFields) ? [...entity.mutatedFields] : [];
+    const expectedAfter = {};
+    for (const ch of matchingChanges) {
+      if (ch.field && !existingFields.includes(ch.field)) {
+        existingFields.push(ch.field);
+      }
+      expectedAfter[ch.field] = ch.after;
+    }
+
+    return {
+      ...entity,
+      mutatedFields: existingFields,
+      expectedAfter,
+    };
+  });
+
+  return {
+    enrichedEntities,
+    mutatedFields: mutatedFieldsByEntity,
+    expectedAfter: expectedAfterList,
+  };
+}
+
+function buildCommittedAfter(changes, verificationMismatches = []) {
+  const mismatchMap = new Map();
+  for (const m of verificationMismatches) {
+    if (m && m.entityId && m.field) {
+      mismatchMap.set(`${m.entityId}::${m.field}`, m.actual);
+    }
+  }
+  return changes.map((change) => {
+    const key = `${change.entityId}::${change.field}`;
+    if (mismatchMap.has(key)) {
+      return {
+        ...change,
+        after: mismatchMap.get(key),
+      };
+    }
+    return { ...change };
+  });
+}
+
+function valueMatchesSnapshotBefore(snapshot, mismatch) {
+  const entities = Array.isArray(snapshot?.entities) ? snapshot.entities : [];
+  const entity = entities.find((e) => e.entityId === mismatch.entityId);
+  if (!entity) {
+    return false;
+  }
+  if (entity.entityType === "variant" && mismatch.field === "priceCents") {
+    return mismatch.actual === entity.before?.priceCents;
+  }
+  if (entity.entityType === "product") {
+    if (mismatch.field === "tags") {
+      return tagSetsEqual(mismatch.actual, entity.before?.tags);
+    }
+    return mismatch.actual === entity.before?.[mismatch.field];
+  }
+  if (entity.entityType === "metafield") {
+    const expectedBefore = entity.existed ? (entity.before?.value ?? null) : null;
+    return mismatch.actual === expectedBefore;
+  }
+  if (entity.entityType === "page") {
+    return mismatch.actual === entity.before?.[mismatch.field];
+  }
+  if (entity.entityType === "discount") {
+    if (!entity.existed) {
+      return mismatch.actual === "EXPIRED" || mismatch.actual === "DELETED" || mismatch.actual === null;
+    }
+    return mismatch.actual === entity.before?.[mismatch.field];
+  }
+  if (entity.entityType === "redirect") {
+    if (!entity.existed) {
+      return mismatch.actual === null;
+    }
+    return mismatch.actual === entity.before?.[mismatch.field];
+  }
+  return false;
+}
+
 /**
  * Create the core ShopFoil execution engine coordinating dry-run diff previews,
  * guardrail policy evaluation, pre-write snapshots, independent post-write
@@ -74,7 +486,8 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
       changes,
     });
 
-    const policy = getPolicy(domain);
+    const storedPolicy = await Promise.resolve(activeStore.getPolicy(domain));
+    const policy = storedPolicy ? normalizePolicy(storedPolicy) : normalizePolicy(DEFAULT_POLICY);
     const policyHash = sha256Hex(canonicalStringify(policy));
     const policyResult = evaluatePolicy(policy, diff);
     const status = decisionToPlanStatus(policyResult.decision);
@@ -103,7 +516,7 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
       committedAt: null,
     };
 
-    activeStore.savePlan(planRecord);
+    await Promise.resolve(activeStore.savePlan(planRecord));
 
     return {
       planId,
@@ -121,7 +534,7 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
 
   async function commitPlan({ shopDomain, planId, actor = "agent", approvedBy = null }) {
     const domain = normalizeDomain(shopDomain);
-    const plan = activeStore.getPlan(planId);
+    const plan = await Promise.resolve(activeStore.getPlan(planId, domain));
 
     if (!plan || plan.shopDomain !== domain) {
       return {
@@ -191,43 +604,63 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
       };
     }
 
-    // Re-evaluate stored policy/diff before touching the GraphQL adapter.
-    const recheck = evaluatePolicy(plan.policy ?? getPolicy(domain), plan.diff);
-    if (recheck.decision === "DENY") {
-      return {
-        committed: false,
-        planId: plan.planId,
-        status: "DENIED",
-        decision: "DENY",
-        reason: "Plan failed policy re-evaluation before commit; zero GraphQL writes executed",
-        violations: recheck.violations,
-        graphqlWritesExecuted: 0,
-      };
-    }
-
     if (inFlightPlans.has(plan.planId)) {
       return {
         committed: false,
+        alreadyCommitted: true,
         planId: plan.planId,
         status: "IN_PROGRESS",
-        reason: "Plan commit is already in progress",
+        reason: "Plan is already committed or in progress",
         graphqlWritesExecuted: 0,
       };
     }
 
+    let storeLockClaimed = false;
     inFlightPlans.add(plan.planId);
     try {
+      if (typeof activeStore.claimPlanForCommit === "function") {
+        const claimRes = await activeStore.claimPlanForCommit(domain, plan.planId);
+        if (!claimRes || claimRes.claimed !== true) {
+          const existing = await Promise.resolve(activeStore.getPlan(plan.planId, domain));
+          return {
+            committed: false,
+            alreadyCommitted: true,
+            planId: plan.planId,
+            status: claimRes?.status || existing?.status || "COMMITTED",
+            snapshotId: existing?.snapshotId ?? null,
+            receiptId: existing?.receiptId ?? null,
+            reason: "Plan is already committed or in progress",
+            graphqlWritesExecuted: 0,
+          };
+        }
+        storeLockClaimed = true;
+      }
+
+      const latestPlan = (await Promise.resolve(activeStore.getPlan(plan.planId, domain))) ?? plan;
+      if (latestPlan.status === "COMMITTED" || latestPlan.status === "COMMITTED_WITH_DRIFT") {
+        return {
+          committed: false,
+          alreadyCommitted: true,
+          planId: latestPlan.planId,
+          status: latestPlan.status,
+          snapshotId: latestPlan.snapshotId,
+          receiptId: latestPlan.receiptId,
+          reason: "Plan is already committed or in progress",
+          graphqlWritesExecuted: 0,
+        };
+      }
+
       const adapter = adapterFactory(domain);
       const actorName = typeof actor === "string" && actor.trim() ? actor.trim() : "agent";
 
-      // 1. Capture and persist immutable pre-write snapshot BEFORE any GraphQL mutation.
-      const rawSnapshot = await adapter.snapshotEntities(plan.diff.changes);
+      // 1. Fetch live Shopify pre-write snapshot BEFORE any GraphQL mutation.
+      const rawSnapshot = await adapter.snapshotEntities(latestPlan.diff.changes);
       const isEnvelope =
         rawSnapshot !== null &&
         typeof rawSnapshot === "object" &&
         !Array.isArray(rawSnapshot) &&
         Array.isArray(rawSnapshot.entities);
-      const snapshotEntities = isEnvelope
+      const rawEntities = isEnvelope
         ? rawSnapshot.entities
         : Array.isArray(rawSnapshot)
           ? rawSnapshot
@@ -235,28 +668,113 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
       const snapshotOperation =
         isEnvelope && typeof rawSnapshot.operation === "string" && rawSnapshot.operation.trim()
           ? rawSnapshot.operation.trim()
-          : plan.operation;
-      const snapshotId = `snp_${randomBytes(8).toString("hex")}`;
+          : latestPlan.operation;
       const snapshotCreatedAt =
         isEnvelope && typeof rawSnapshot.capturedAt === "string" && rawSnapshot.capturedAt.trim()
           ? rawSnapshot.capturedAt.trim()
           : new Date().toISOString();
+
+      // 2. Pre-commit CAS check: verify live Shopify state still matches previewed before values.
+      const casMismatches = checkPreCommitCas(latestPlan.diff.changes, rawEntities);
+      if (casMismatches.length > 0) {
+        await Promise.resolve(
+          activeStore.savePlan({
+            ...latestPlan,
+            status: "STALE_PLAN_CONFLICT",
+            updatedAt: new Date().toISOString(),
+          }),
+        );
+        return {
+          committed: false,
+          status: "STALE_PLAN_CONFLICT",
+          conflict: true,
+          planId: latestPlan.planId,
+          mismatches: casMismatches,
+          reason: "Live Shopify state changed since preview; create a fresh preview before committing",
+          graphqlWritesExecuted: 0,
+        };
+      }
+
+      // 3. Live policy re-check against current store policy and live tags/collections.
+      const storedLivePolicy = await Promise.resolve(activeStore.getPolicy(domain));
+      const livePolicy = storedLivePolicy
+        ? normalizePolicy(storedLivePolicy)
+        : normalizePolicy(DEFAULT_POLICY);
+      const livePolicyHash = sha256Hex(canonicalStringify(livePolicy));
+      const freshDiff = enrichDiffWithLiveTagsAndCollections(latestPlan.diff, rawEntities);
+      const recheck = evaluatePolicy(livePolicy, freshDiff);
+
+      if (recheck.decision === "DENY") {
+        await Promise.resolve(
+          activeStore.savePlan({
+            ...latestPlan,
+            status: "DENIED",
+            decision: "DENY",
+            policy: livePolicy,
+            policyHash: livePolicyHash,
+            policyResult: recheck,
+            updatedAt: new Date().toISOString(),
+          }),
+        );
+        return {
+          committed: false,
+          planId: latestPlan.planId,
+          status: "DENIED",
+          decision: "DENY",
+          policy: recheck,
+          violations: recheck.violations,
+          reason: "Plan denied by live store guardrail policy; zero GraphQL writes executed",
+          graphqlWritesExecuted: 0,
+        };
+      }
+
+      if (recheck.decision === "NEEDS_APPROVAL" && !approver) {
+        await Promise.resolve(
+          activeStore.savePlan({
+            ...latestPlan,
+            status: "PENDING_APPROVAL",
+            decision: "NEEDS_APPROVAL",
+            policy: livePolicy,
+            policyHash: livePolicyHash,
+            policyResult: recheck,
+            updatedAt: new Date().toISOString(),
+          }),
+        );
+        return {
+          committed: false,
+          planId: latestPlan.planId,
+          status: "PENDING_APPROVAL",
+          decision: "NEEDS_APPROVAL",
+          policy: recheck,
+          violations: recheck.violations,
+          reason: "Human approval required in Shopify Admin",
+          graphqlWritesExecuted: 0,
+        };
+      }
+
+      // 4. Attach mutatedFields/expectedAfter and durably persist pre-write snapshot BEFORE mutation.
+      const { enrichedEntities, mutatedFields, expectedAfter } =
+        enrichSnapshotWithMutatedMetadata(rawEntities, latestPlan.diff.changes);
+      const snapshotId = `snp_${randomBytes(8).toString("hex")}`;
       const snapshotHash =
         isEnvelope && typeof rawSnapshot.snapshotHash === "string" && rawSnapshot.snapshotHash.trim()
           ? rawSnapshot.snapshotHash.trim()
-          : sha256Hex(canonicalStringify(snapshotEntities));
+          : sha256Hex(canonicalStringify(enrichedEntities));
 
-      activeStore.saveSnapshot({
+      const snapshotRecord = {
         snapshotId,
-        planId: plan.planId,
+        planId: latestPlan.planId,
         shopDomain: domain,
         operation: snapshotOperation,
         ...(isEnvelope && rawSnapshot.version !== undefined ? { version: rawSnapshot.version } : {}),
         capturedAt: snapshotCreatedAt,
         status: "ACTIVE",
         snapshotHash,
-        entities: snapshotEntities,
-        changes: plan.diff.changes,
+        entities: enrichedEntities,
+        changes: latestPlan.diff.changes,
+        mutatedFields,
+        expectedAfter,
+        committedAfter: null,
         actor: actorName,
         approvedBy: approver,
         createdAt: snapshotCreatedAt,
@@ -264,79 +782,198 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
         rolledBackBy: null,
         rollbackReceiptId: null,
         rollbackVerified: null,
-      });
+      };
 
-      // 2. Execute GraphQL mutations via adapter.
-      const applyResult = await adapter.applyChanges(plan.operation, plan.diff.changes);
+      await Promise.resolve(activeStore.saveSnapshot(snapshotRecord));
+      if (typeof activeStore.persistSnapshotImmediately === "function") {
+        await activeStore.persistSnapshotImmediately(snapshotRecord);
+      }
+
+      // 5. Execute GraphQL mutations via adapter with mid-batch failure recovery.
+      let applyResult;
+      try {
+        applyResult = await adapter.applyChanges(latestPlan.operation, latestPlan.diff.changes);
+      } catch (err) {
+        const errorMessage = err?.message ?? String(err);
+        const partialUserErrors = Array.isArray(err?.userErrors) ? err.userErrors : [];
+        let partialVerification = null;
+        try {
+          const verifyFn =
+            typeof adapter.verifyAppliedState === "function"
+              ? adapter.verifyAppliedState.bind(adapter)
+              : typeof adapter.readBackAndVerify === "function"
+                ? adapter.readBackAndVerify.bind(adapter)
+                : null;
+          if (verifyFn) {
+            partialVerification = await verifyFn(latestPlan.operation, latestPlan.diff.changes);
+          }
+        } catch {
+          partialVerification = null;
+        }
+
+        const partialMismatches = Array.isArray(partialVerification?.mismatches)
+          ? partialVerification.mismatches
+          : [];
+        const partialReadbackHash =
+          partialVerification?.readbackHash ??
+          sha256Hex(canonicalStringify({ partialFailure: true, error: errorMessage }));
+        const timestamp = new Date().toISOString();
+        const receiptId = `rcp_${randomBytes(8).toString("hex")}`;
+        const partialReceiptPayload = {
+          receiptId,
+          kind: "COMMIT",
+          planId: latestPlan.planId,
+          snapshotId: snapshotRecord.snapshotId,
+          shopDomain: domain,
+          operation: latestPlan.operation,
+          policyHash: livePolicyHash,
+          snapshotHash,
+          diffHash: latestPlan.diff.diffHash,
+          readbackHash: partialReadbackHash,
+          verified: false,
+          partialFailure: true,
+          error: errorMessage,
+          mismatches: partialMismatches,
+          userErrors: partialUserErrors,
+          actor: actorName,
+          approvedBy: approver,
+          timestamp,
+        };
+        const partialReceipt = signReceipt(partialReceiptPayload, activeKeys);
+        const receiptRecord = {
+          receiptId,
+          kind: "COMMIT",
+          shopDomain: domain,
+          planId: latestPlan.planId,
+          snapshotId: snapshotRecord.snapshotId,
+          operation: latestPlan.operation,
+          verified: false,
+          partialFailure: true,
+          error: errorMessage,
+          mismatches: partialMismatches,
+          userErrors: partialUserErrors,
+          actor: actorName,
+          approvedBy: approver,
+          timestamp,
+          createdAt: timestamp,
+          receipt: partialReceipt,
+        };
+        await Promise.resolve(activeStore.saveReceipt(receiptRecord));
+        await Promise.resolve(
+          activeStore.savePlan({
+            ...latestPlan,
+            status: "PARTIAL_FAILURE",
+            policy: livePolicy,
+            policyHash: livePolicyHash,
+            policyResult: recheck,
+            approvedBy: approver,
+            snapshotId: snapshotRecord.snapshotId,
+            receiptId: receiptRecord.receiptId,
+            updatedAt: timestamp,
+          }),
+        );
+
+        return {
+          committed: false,
+          partialFailure: true,
+          status: "PARTIAL_FAILURE",
+          planId: latestPlan.planId,
+          snapshotId: snapshotRecord.snapshotId,
+          receiptId: receiptRecord.receiptId,
+          error: errorMessage,
+          verified: false,
+          mismatches: partialMismatches,
+          userErrors: partialUserErrors,
+          receipt: receiptRecord.receipt,
+        };
+      }
+
       const userErrors = Array.isArray(applyResult?.userErrors) ? applyResult.userErrors : [];
-      const graphqlWritesExecuted = resolveWriteCount(applyResult, plan.diff.changes.length);
+      const graphqlWritesExecuted = resolveWriteCount(applyResult, latestPlan.diff.changes.length);
 
-      // 3. Independently re-read affected entities via GraphQL to verify applied state.
+      // 6. Independently re-read affected entities via GraphQL to verify applied state.
       const verifyFn =
         typeof adapter.verifyAppliedState === "function"
           ? adapter.verifyAppliedState.bind(adapter)
           : adapter.readBackAndVerify.bind(adapter);
-      const verification = await verifyFn(plan.operation, plan.diff.changes);
+      const verification = await verifyFn(latestPlan.operation, latestPlan.diff.changes);
       const mismatches = Array.isArray(verification?.mismatches) ? verification.mismatches : [];
       const verified =
         Boolean(verification?.verified) && mismatches.length === 0 && userErrors.length === 0;
       const readbackHash =
         verification?.readbackHash ?? sha256Hex(canonicalStringify({ verified, mismatches }));
 
-      // 4. Sign Ed25519 execution receipt binding all hashes and read-back proof.
+      // Record post-commit state on snapshot so rollback CAS can detect subsequent external edits.
+      const committedAfter = buildCommittedAfter(latestPlan.diff.changes, mismatches);
+      await Promise.resolve(
+        activeStore.saveSnapshot({
+          ...snapshotRecord,
+          committedAfter,
+        }),
+      );
+
+      // 7. Sign Ed25519 execution receipt binding all hashes, userErrors, and read-back proof.
       const timestamp = new Date().toISOString();
       const receiptId = `rcp_${randomBytes(8).toString("hex")}`;
       const receiptPayload = {
         receiptId,
         kind: "COMMIT",
-        planId: plan.planId,
+        planId: latestPlan.planId,
         snapshotId,
         shopDomain: domain,
-        operation: plan.operation,
-        policyHash: plan.policyHash,
+        operation: latestPlan.operation,
+        policyHash: livePolicyHash,
         snapshotHash,
-        diffHash: plan.diff.diffHash,
+        diffHash: latestPlan.diff.diffHash,
         readbackHash,
-        verified,
-        mismatches,
-        actor: actorName,
-        approvedBy: approver,
-        timestamp,
-      };
-      const receipt = signReceipt(receiptPayload, activeKeys);
-
-      activeStore.saveReceipt({
-        receiptId,
-        kind: "COMMIT",
-        shopDomain: domain,
-        planId: plan.planId,
-        snapshotId,
-        operation: plan.operation,
         verified,
         mismatches,
         userErrors,
         actor: actorName,
         approvedBy: approver,
         timestamp,
-        createdAt: timestamp,
-        receipt,
-      });
+      };
+      const receipt = signReceipt(receiptPayload, activeKeys);
 
-      // 5. Mark plan committed (or committed with drift if read-back caught a mismatch).
+      await Promise.resolve(
+        activeStore.saveReceipt({
+          receiptId,
+          kind: "COMMIT",
+          shopDomain: domain,
+          planId: latestPlan.planId,
+          snapshotId,
+          operation: latestPlan.operation,
+          verified,
+          mismatches,
+          userErrors,
+          actor: actorName,
+          approvedBy: approver,
+          timestamp,
+          createdAt: timestamp,
+          receipt,
+        }),
+      );
+
+      // 8. Mark plan committed (or committed with drift if read-back caught a mismatch).
       const finalStatus = verified ? "COMMITTED" : "COMMITTED_WITH_DRIFT";
-      activeStore.savePlan({
-        ...plan,
-        status: finalStatus,
-        approvedBy: approver,
-        snapshotId,
-        receiptId,
-        committedAt: timestamp,
-        updatedAt: timestamp,
-      });
+      await Promise.resolve(
+        activeStore.savePlan({
+          ...latestPlan,
+          status: finalStatus,
+          policy: livePolicy,
+          policyHash: livePolicyHash,
+          policyResult: recheck,
+          approvedBy: approver,
+          snapshotId,
+          receiptId,
+          committedAt: timestamp,
+          updatedAt: timestamp,
+        }),
+      );
 
       return {
         committed: true,
-        planId: plan.planId,
+        planId: latestPlan.planId,
         snapshotId,
         receiptId,
         status: finalStatus,
@@ -345,13 +982,20 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
         userErrors,
         appliedCount: applyResult?.appliedCount ?? 0,
         graphqlWritesExecuted,
-        policyHash: plan.policyHash,
+        policyHash: livePolicyHash,
         snapshotHash,
-        diffHash: plan.diff.diffHash,
+        diffHash: latestPlan.diff.diffHash,
         readbackHash,
         receipt,
       };
     } finally {
+      if (storeLockClaimed && typeof activeStore.releasePlanLock === "function") {
+        try {
+          await activeStore.releasePlanLock(domain, plan.planId);
+        } catch {
+          // Ignore lock release failure after commit finishes.
+        }
+      }
       inFlightPlans.delete(plan.planId);
     }
   }
@@ -412,9 +1056,9 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
     };
   }
 
-  async function rollbackSnapshot({ shopDomain, snapshotId, actor = "merchant" }) {
+  async function rollbackSnapshot({ shopDomain, snapshotId, actor = "merchant", force = false }) {
     const domain = normalizeDomain(shopDomain);
-    const snapshot = activeStore.getSnapshot(snapshotId);
+    const snapshot = await Promise.resolve(activeStore.getSnapshot(snapshotId, domain));
 
     if (!snapshot || snapshot.shopDomain !== domain) {
       return {
@@ -448,87 +1092,193 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
       };
     }
 
+    let storeLockClaimed = false;
     inFlightSnapshots.add(snapshot.snapshotId);
     try {
+      if (typeof activeStore.claimSnapshotForRollback === "function") {
+        const claimRes = await activeStore.claimSnapshotForRollback(domain, snapshot.snapshotId);
+        if (!claimRes || claimRes.claimed !== true) {
+          const existing = await Promise.resolve(
+            activeStore.getSnapshot(snapshot.snapshotId, domain),
+          );
+          return {
+            rolledBack: false,
+            alreadyRolledBack: existing?.status === "ROLLED_BACK",
+            snapshotId: snapshot.snapshotId,
+            status: claimRes?.status || existing?.status || "ROLLED_BACK",
+            rollbackReceiptId: existing?.rollbackReceiptId ?? null,
+            reason: "Snapshot rollback is already completed or in progress",
+            graphqlWritesExecuted: 0,
+          };
+        }
+        storeLockClaimed = true;
+      }
+
+      const latestSnapshot =
+        (await Promise.resolve(activeStore.getSnapshot(snapshot.snapshotId, domain))) ?? snapshot;
+      if (latestSnapshot.status === "ROLLED_BACK") {
+        return {
+          rolledBack: false,
+          alreadyRolledBack: true,
+          snapshotId: latestSnapshot.snapshotId,
+          status: "ROLLED_BACK",
+          rollbackReceiptId: latestSnapshot.rollbackReceiptId,
+          reason: "Snapshot has already been rolled back; refusing double-rollback",
+          graphqlWritesExecuted: 0,
+        };
+      }
+
       const adapter = adapterFactory(domain);
       const actorName = typeof actor === "string" && actor.trim() ? actor.trim() : "merchant";
 
-      // 1. Apply inverse GraphQL writes restoring pre-write snapshot state.
-      const restoreResult = await adapter.restoreSnapshot(snapshot);
-      const userErrors = Array.isArray(restoreResult?.userErrors) ? restoreResult.userErrors : [];
+      // 1. Pre-rollback CAS check: detect external edits made after commit unless force=true.
+      if (!force && latestSnapshot.committedAfter) {
+        let casMismatches = [];
+        if (
+          Array.isArray(latestSnapshot.committedAfter) &&
+          latestSnapshot.committedAfter.length > 0 &&
+          typeof adapter.verifyAppliedState === "function"
+        ) {
+          const casCheck = await adapter.verifyAppliedState(
+            latestSnapshot.operation,
+            latestSnapshot.committedAfter,
+          );
+          const rawMismatches = Array.isArray(casCheck?.mismatches) ? casCheck.mismatches : [];
+          casMismatches =
+            latestSnapshot.status === "ROLLBACK_FAILED"
+              ? rawMismatches.filter((m) => !valueMatchesSnapshotBefore(latestSnapshot, m))
+              : rawMismatches;
+        } else if (
+          typeof adapter.snapshotEntities === "function" &&
+          Array.isArray(latestSnapshot.changes) &&
+          latestSnapshot.changes.length > 0
+        ) {
+          const liveSnap = await adapter.snapshotEntities(latestSnapshot.changes);
+          const liveEntities = Array.isArray(liveSnap?.entities)
+            ? liveSnap.entities
+            : Array.isArray(liveSnap)
+              ? liveSnap
+              : [];
+          const expectedChanges = Array.isArray(latestSnapshot.committedAfter)
+            ? latestSnapshot.committedAfter.map((c) => ({ ...c, before: c.after }))
+            : [];
+          const rawMismatches = checkPreCommitCas(expectedChanges, liveEntities);
+          casMismatches =
+            latestSnapshot.status === "ROLLBACK_FAILED"
+              ? rawMismatches.filter((m) => !valueMatchesSnapshotBefore(latestSnapshot, m))
+              : rawMismatches;
+        }
 
-      // 2. Independently re-read entities to verify restored pre-write state.
-      const verification = await adapter.verifyRestoredState(snapshot);
+        if (casMismatches.length > 0) {
+          return {
+            rolledBack: false,
+            status: "ROLLBACK_CONFLICT",
+            conflict: true,
+            snapshotId: latestSnapshot.snapshotId,
+            mismatches: casMismatches,
+            reason: "Live Shopify state changed since commit; inspect before forcing rollback",
+            graphqlWritesExecuted: 0,
+          };
+        }
+      }
+
+      // 2. Apply inverse GraphQL writes restoring pre-write snapshot state.
+      const restoreResult = await adapter.restoreSnapshot(latestSnapshot);
+      const restoreUserErrors = Array.isArray(restoreResult?.userErrors)
+        ? restoreResult.userErrors
+        : [];
+
+      // 3. Independently re-read entities to verify restored pre-write state.
+      const verification = await adapter.verifyRestoredState(latestSnapshot);
       const mismatches = Array.isArray(verification?.mismatches) ? verification.mismatches : [];
       const verified =
-        Boolean(verification?.verified) && mismatches.length === 0 && userErrors.length === 0;
+        Boolean(verification?.verified) &&
+        mismatches.length === 0 &&
+        restoreUserErrors.length === 0;
       const readbackHash =
         verification?.readbackHash ?? sha256Hex(canonicalStringify({ verified, mismatches }));
+      const succeeded = restoreUserErrors.length === 0 && verified;
+      const finalStatus = succeeded ? "ROLLED_BACK" : "ROLLBACK_FAILED";
 
-      // 3. Sign Ed25519 rollback receipt.
+      // 4. Sign Ed25519 rollback receipt binding userErrors and read-back proof.
       const timestamp = new Date().toISOString();
       const receiptId = `rcp_${randomBytes(8).toString("hex")}`;
-      const linkedPlan = snapshot.planId ? activeStore.getPlan(snapshot.planId) : null;
+      const linkedPlan = latestSnapshot.planId
+        ? await Promise.resolve(activeStore.getPlan(latestSnapshot.planId, domain))
+        : null;
       const receiptPayload = {
         receiptId,
         kind: "ROLLBACK",
-        planId: snapshot.planId ?? null,
-        snapshotId: snapshot.snapshotId,
+        planId: latestSnapshot.planId ?? null,
+        snapshotId: latestSnapshot.snapshotId,
         shopDomain: domain,
-        operation: `rollback:${snapshot.operation}`,
+        operation: `rollback:${latestSnapshot.operation}`,
         policyHash: linkedPlan?.policyHash ?? null,
-        snapshotHash: snapshot.snapshotHash,
+        snapshotHash: latestSnapshot.snapshotHash,
         diffHash: linkedPlan?.diff?.diffHash ?? null,
         readbackHash,
         verified,
         mismatches,
+        userErrors: restoreUserErrors,
         actor: actorName,
         approvedBy: actorName,
         timestamp,
       };
       const receipt = signReceipt(receiptPayload, activeKeys);
 
-      activeStore.saveReceipt({
-        receiptId,
-        kind: "ROLLBACK",
-        shopDomain: domain,
-        planId: snapshot.planId ?? null,
-        snapshotId: snapshot.snapshotId,
-        operation: `rollback:${snapshot.operation}`,
-        verified,
-        mismatches,
-        userErrors,
-        actor: actorName,
-        approvedBy: actorName,
-        timestamp,
-        createdAt: timestamp,
-        receipt,
-      });
+      await Promise.resolve(
+        activeStore.saveReceipt({
+          receiptId,
+          kind: "ROLLBACK",
+          shopDomain: domain,
+          planId: latestSnapshot.planId ?? null,
+          snapshotId: latestSnapshot.snapshotId,
+          operation: `rollback:${latestSnapshot.operation}`,
+          verified,
+          mismatches,
+          userErrors: restoreUserErrors,
+          actor: actorName,
+          approvedBy: actorName,
+          timestamp,
+          createdAt: timestamp,
+          receipt,
+        }),
+      );
 
-      // 4. Mark snapshot ROLLED_BACK so double-rollback is permanently refused.
-      activeStore.saveSnapshot({
-        ...snapshot,
-        status: "ROLLED_BACK",
-        rolledBackAt: timestamp,
-        rolledBackBy: actorName,
-        rollbackReceiptId: receiptId,
-        rollbackVerified: verified,
-      });
+      // 5. Mark snapshot ROLLED_BACK only when verified with zero userErrors; otherwise ROLLBACK_FAILED for retry.
+      await Promise.resolve(
+        activeStore.saveSnapshot({
+          ...latestSnapshot,
+          status: finalStatus,
+          rolledBackAt: succeeded ? timestamp : (latestSnapshot.rolledBackAt ?? null),
+          rolledBackBy: succeeded ? actorName : (latestSnapshot.rolledBackBy ?? null),
+          lastRollbackAttemptAt: timestamp,
+          rollbackReceiptId: receiptId,
+          rollbackVerified: verified,
+        }),
+      );
 
       return {
-        rolledBack: true,
-        snapshotId: snapshot.snapshotId,
-        planId: snapshot.planId ?? null,
-        status: "ROLLED_BACK",
+        rolledBack: succeeded,
+        snapshotId: latestSnapshot.snapshotId,
+        planId: latestSnapshot.planId ?? null,
+        status: finalStatus,
         verified,
         mismatches,
-        userErrors,
+        userErrors: restoreUserErrors,
         restoredCount: restoreResult?.restoredCount ?? 0,
         readbackHash,
         receiptId,
         receipt,
       };
     } finally {
+      if (storeLockClaimed && typeof activeStore.releaseSnapshotLock === "function") {
+        try {
+          await activeStore.releaseSnapshotLock(domain, snapshot.snapshotId);
+        } catch {
+          // Ignore lock release failure after rollback finishes.
+        }
+      }
       inFlightSnapshots.delete(snapshot.snapshotId);
     }
   }
@@ -553,16 +1303,16 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
     return activeStore.listReceipts(shopDomain);
   }
 
-  function getPlan(planId) {
-    return activeStore.getPlan(planId);
+  function getPlan(planId, shopDomain) {
+    return activeStore.getPlan(planId, shopDomain);
   }
 
-  function getSnapshot(snapshotId) {
-    return activeStore.getSnapshot(snapshotId);
+  function getSnapshot(snapshotId, shopDomain) {
+    return activeStore.getSnapshot(snapshotId, shopDomain);
   }
 
-  function getReceipt(receiptId) {
-    return activeStore.getReceipt(receiptId);
+  function getReceipt(receiptId, shopDomain) {
+    return activeStore.getReceipt(receiptId, shopDomain);
   }
 
   return {

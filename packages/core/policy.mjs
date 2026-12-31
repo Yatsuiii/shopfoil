@@ -42,6 +42,23 @@ function roundPct(value) {
   return Number(value.toFixed(4));
 }
 
+function cleanPctForCompare(value) {
+  return Number(value.toFixed(6));
+}
+
+function countUniqueEntities(changes) {
+  const uniqueIds = new Set();
+  for (let i = 0; i < changes.length; i += 1) {
+    const ch = changes[i];
+    if (ch && typeof ch === "object" && typeof ch.entityId === "string" && ch.entityId.trim()) {
+      uniqueIds.add(ch.entityId.trim());
+    } else {
+      uniqueIds.add(`__row_${i}`);
+    }
+  }
+  return uniqueIds.size;
+}
+
 function normalizeStringList(value, fieldName) {
   if (!Array.isArray(value)) {
     throw new TypeError(`Policy field '${fieldName}' must be an array of strings`);
@@ -264,33 +281,34 @@ export function evaluatePolicy(policy, diff) {
   }
 
   const changes = diff.changes;
+  const uniqueEntityCount = countUniqueEntities(changes);
   const protectedTagSet = new Set(effectivePolicy.protectedTags.map((t) => t.toLowerCase()));
   const protectedCollectionSet = new Set(
     effectivePolicy.protectedCollectionHandles.map((h) => h.toLowerCase()),
   );
 
-  if (changes.length > effectivePolicy.maxEntitiesPerBatch) {
+  if (uniqueEntityCount > effectivePolicy.maxEntitiesPerBatch) {
     violations.push(
       makeViolation(
         "BATCH_EXCEEDS_MAX_ENTITIES",
         "DENY",
         null,
-        `Batch modifies ${changes.length} entities, exceeding hard limit of ${effectivePolicy.maxEntitiesPerBatch}`,
+        `Batch modifies ${uniqueEntityCount} entities, exceeding hard limit of ${effectivePolicy.maxEntitiesPerBatch}`,
         "batchSize",
         0,
-        changes.length,
+        uniqueEntityCount,
       ),
     );
-  } else if (changes.length > effectivePolicy.approvalThresholdEntities) {
+  } else if (uniqueEntityCount > effectivePolicy.approvalThresholdEntities) {
     violations.push(
       makeViolation(
         "BATCH_EXCEEDS_APPROVAL_THRESHOLD",
         "NEEDS_APPROVAL",
         null,
-        `Batch modifies ${changes.length} entities, exceeding human approval threshold of ${effectivePolicy.approvalThresholdEntities}`,
+        `Batch modifies ${uniqueEntityCount} entities, exceeding human approval threshold of ${effectivePolicy.approvalThresholdEntities}`,
         "batchSize",
         0,
-        changes.length,
+        uniqueEntityCount,
       ),
     );
   }
@@ -486,11 +504,12 @@ export function evaluatePolicy(policy, diff) {
         const deltaPct = ((afterCents - beforeCents) / beforeCents) * 100;
         if (deltaPct < 0) {
           const dropPct = Math.abs(deltaPct);
+          const compareDrop = cleanPctForCompare(dropPct);
           const roundedDrop = roundPct(dropPct);
           if (roundedDrop > maxPriceDropPctObserved) {
             maxPriceDropPctObserved = roundedDrop;
           }
-          if (dropPct > effectivePolicy.maxPriceDropPct) {
+          if (compareDrop > effectivePolicy.maxPriceDropPct) {
             violations.push(
               makeViolation(
                 "PRICE_DROP_EXCEEDS_MAX",
@@ -502,7 +521,7 @@ export function evaluatePolicy(policy, diff) {
                 afterRaw,
               ),
             );
-          } else if (dropPct > effectivePolicy.approvalPriceDropPct) {
+          } else if (compareDrop > effectivePolicy.approvalPriceDropPct) {
             violations.push(
               makeViolation(
                 "PRICE_DROP_REQUIRES_APPROVAL",
@@ -516,8 +535,9 @@ export function evaluatePolicy(policy, diff) {
             );
           }
         } else if (deltaPct > 0) {
+          const compareIncrease = cleanPctForCompare(deltaPct);
           const roundedIncrease = roundPct(deltaPct);
-          if (deltaPct > effectivePolicy.maxPriceIncreasePct) {
+          if (compareIncrease > effectivePolicy.maxPriceIncreasePct) {
             violations.push(
               makeViolation(
                 "PRICE_INCREASE_EXCEEDS_MAX",
@@ -535,9 +555,12 @@ export function evaluatePolicy(policy, diff) {
       continue;
     }
 
-    // 5. Discount rules (fail closed on missing, NaN, negative, or malformed discountPct)
+    // 5. Discount rules (fail closed on missing, NaN, negative, or malformed discountPct).
+    // Turning OFF (deactivating) an existing >maxDiscountPct discount must always be allowed.
+    const isDiscountDeactivation =
+      change.entityType === "discount" && change.meta?.action === "deactivate";
     const discountInfo = extractDiscountPct(change);
-    if (discountInfo.present) {
+    if (discountInfo.present && !isDiscountDeactivation) {
       const discountVal = discountInfo.value;
       if (!isFiniteNumber(discountVal) || discountVal < 0) {
         violations.push(
@@ -552,11 +575,12 @@ export function evaluatePolicy(policy, diff) {
           ),
         );
       } else {
+        const compareDiscount = cleanPctForCompare(discountVal);
         const roundedDiscount = roundPct(discountVal);
         if (roundedDiscount > maxDiscountPctObserved) {
           maxDiscountPctObserved = roundedDiscount;
         }
-        if (discountVal > effectivePolicy.maxDiscountPct) {
+        if (compareDiscount > effectivePolicy.maxDiscountPct) {
           violations.push(
             makeViolation(
               "DISCOUNT_EXCEEDS_MAX",
@@ -614,7 +638,7 @@ export function evaluatePolicy(policy, diff) {
     decision,
     violations,
     summary: {
-      entityCount: changes.length,
+      entityCount: uniqueEntityCount,
       maxPriceDropPctObserved,
       maxDiscountPctObserved,
       protectedHits,

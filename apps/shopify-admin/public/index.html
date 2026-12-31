@@ -12,13 +12,13 @@
   <!--SHOPFOIL_BOOT-->
 </head>
 <body>
-  <!-- Native Shopify App Bridge sidebar navigation (hidden outside Shopify Admin iframe) -->
-  <ui-nav-menu>
-    <a href="/" rel="home" data-nav-tab="approvals">Approvals &amp; Dry-Run Diffs</a>
-    <a href="/snapshots" data-nav-tab="snapshots">Snapshots &amp; 1-Click Rollback</a>
-    <a href="/policy" data-nav-tab="policy">Store Guardrails</a>
-    <a href="/connect" data-nav-tab="connect">Connect Claude Code / Cursor</a>
-  </ui-nav-menu>
+  <!-- Native Shopify App Bridge / Polaris web components sidebar navigation -->
+  <s-app-nav>
+    <s-link href="/" rel="home" data-nav-tab="approvals">Approvals &amp; Dry-Run Diffs</s-link>
+    <s-link href="/snapshots" data-nav-tab="snapshots">Snapshots &amp; 1-Click Rollback</s-link>
+    <s-link href="/policy" data-nav-tab="policy">Store Guardrails</s-link>
+    <s-link href="/connect" data-nav-tab="connect">Connect Claude Code / Cursor</s-link>
+  </s-app-nav>
 
   <!-- Polaris Contextual Save Bar (visible when Store Guardrails form has unsaved edits) -->
   <div id="save-bar" class="save-bar hidden" role="region" aria-label="Unsaved changes">
@@ -76,7 +76,7 @@
         <div class="p-page-title-row">
           <h1 id="page-title" class="p-page-title">Approvals &amp; dry-run diffs</h1>
           <span id="mode-pill" class="p-badge p-badge-neutral">Loading</span>
-          <span id="api-version" class="p-badge p-badge-neutral mono">GraphQL 2026-01</span>
+          <span id="api-version" class="p-badge p-badge-neutral mono">GraphQL 2026-10</span>
         </div>
         <p id="page-subtitle" class="p-page-subtitle">
           Pre-write dry-run diffs, deterministic policy guardrails, read-back verification, and 1-click rollback.
@@ -132,7 +132,7 @@
       </div>
       <div class="p-banner-body">
         <span class="p-banner-text">
-          <strong>Sandbox store active.</strong> Connected to the 18-SKU mock Shopify GraphQL 2026-01 catalog. Previews execute zero mutations.
+          <strong>Sandbox store active.</strong> Connected to the 18-SKU mock Shopify GraphQL 2026-10 catalog. Previews execute zero mutations.
         </span>
       </div>
       <div class="p-banner-actions">
@@ -142,6 +142,9 @@
         </button>
       </div>
     </div>
+
+    <!-- Top-level Polaris Billing Status / Error Banner (visible across all tabs in live mode) -->
+    <div id="global-billing-banner" class="p-banner p-banner-warning hidden" role="status"></div>
 
     <!-- Polaris Toast Banner -->
     <div id="toast-bar" class="p-toast hidden" role="status" aria-live="polite"></div>
@@ -262,6 +265,18 @@
 
       <!-- Tab 3: Store Guardrails (Polaris Two-Column Layout.AnnotatedSection) -->
       <section id="panel-policy" class="panel hidden" role="tabpanel" aria-labelledby="tab-policy">
+        <div id="enforcement-boundary-banner" class="p-banner p-banner-info" role="note">
+          <div class="p-banner-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+              <circle cx="10" cy="10" r="8" fill="#005BD3" />
+              <path d="M10 9v4.5M10 6.5h.01" stroke="#FFFFFF" stroke-width="1.75" stroke-linecap="round" />
+            </svg>
+          </div>
+          <div class="p-banner-body">
+            <strong>Enforcement boundary:</strong> ShopFoil only governs writes routed through ShopFoil MCP or API tokens. Direct Shopify Admin edits, CSV imports, Shopify Flow, or agents holding separate Shopify Admin credentials bypass ShopFoil.
+          </div>
+        </div>
+
         <form id="policy-form" class="p-annotated-stack" novalidate>
           <!-- Annotated Section 1: Price and discount guardrails -->
           <div class="p-annotated-section">
@@ -410,7 +425,7 @@
             <div class="p-annotated-aside">
               <h2 class="p-section-title">Shopify Admin API scopes</h2>
               <p class="p-section-desc">
-                ShopFoil uses Shopify GraphQL Admin API 2026-01 only, with zero Protected Customer Data (PCD) scopes and zero theme write access.
+                ShopFoil uses Shopify GraphQL Admin API 2026-10 only, with zero Protected Customer Data (PCD) scopes and zero theme write access.
               </p>
             </div>
             <div class="p-card">
@@ -510,12 +525,12 @@
 
           <hr class="p-divider" />
 
-          <!-- Section 3: Shopify Managed Pricing -->
+          <!-- Section 3: Shopify App Pricing -->
           <div class="p-pricing-section">
             <div class="p-pricing-header p-pricing-header-row">
               <div>
-                <h2 class="p-section-title">Shopify Managed Pricing</h2>
-                <p class="p-section-desc">Flat monthly tiers billed natively through Shopify. Every plan includes a 7-day free trial.</p>
+                <h2 class="p-section-title">Shopify App Pricing</h2>
+                <p class="p-section-desc">Free dry-run previews and guardrail rules, or Pro ($29/mo with a 14-day free trial) billed natively through Shopify for guarded live commits and 1-click rollbacks.</p>
               </div>
               <button type="button" id="btn-manage-billing" class="p-btn p-btn-secondary hidden">Manage billing</button>
             </div>

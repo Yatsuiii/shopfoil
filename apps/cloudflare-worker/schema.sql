@@ -47,6 +47,12 @@ CREATE TABLE IF NOT EXISTS kv_meta (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS execution_locks (
+  lock_key TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_plans_shop_domain ON plans (shop_domain);
 CREATE INDEX IF NOT EXISTS idx_snapshots_shop_domain ON snapshots (shop_domain);
 CREATE INDEX IF NOT EXISTS idx_receipts_shop_domain ON receipts (shop_domain);

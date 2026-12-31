@@ -12,7 +12,7 @@ automatically_update_urls_on_dev = false
 
 [access_scopes]
 # Zero Protected Customer Data (PCD) scopes and zero write_themes scope in v1.
-scopes = "write_products,write_discounts,write_metaobjects,write_content"
+scopes = "write_products,write_discounts,write_content,write_online_store_navigation"
 
 [auth]
 redirect_urls = [
@@ -20,11 +20,15 @@ redirect_urls = [
 ]
 
 [webhooks]
-api_version = "2026-01"
+api_version = "2026-10"
 
   [[webhooks.subscriptions]]
   topics = [ "app/uninstalled" ]
   uri = "/webhooks/app/uninstalled"
+
+  [[webhooks.subscriptions]]
+  topics = [ "app_subscriptions/update" ]
+  uri = "/webhooks/app_subscriptions/update"
 
   [[webhooks.subscriptions]]
   compliance_topics = [ "customers/data_request" ]

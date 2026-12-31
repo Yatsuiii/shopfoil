@@ -45,6 +45,8 @@ function normalizeDomain(shopDomain) {
  */
 export function createMemoryStore({ persistPath } = {}) {
   let state = emptyState();
+  const planLocks = new Set();
+  const snapshotLocks = new Set();
 
   if (persistPath && existsSync(persistPath)) {
     const raw = readFileSync(persistPath, "utf8");
@@ -99,10 +101,13 @@ export function createMemoryStore({ persistPath } = {}) {
       const domain = normalizeDomain(shopRecord.shopDomain ?? shopRecord.domain);
       const now = new Date().toISOString();
       const existing = state.shops[domain] ?? {};
+      const hasNewAccessToken =
+        typeof shopRecord.accessToken === "string" && shopRecord.accessToken.trim().length > 0;
       const next = {
         ...existing,
         ...clone(shopRecord),
         shopDomain: domain,
+        ...(hasNewAccessToken ? { uninstalledAt: null } : {}),
         createdAt: existing.createdAt ?? shopRecord.createdAt ?? now,
         updatedAt: now,
       };
@@ -114,18 +119,32 @@ export function createMemoryStore({ persistPath } = {}) {
     clearShopAccessToken(shopDomain) {
       const domain = normalizeDomain(shopDomain);
       const existing = state.shops[domain];
-      if (!existing) {
-        return { cleared: false, shopDomain: domain };
-      }
       const now = new Date().toISOString();
+      let revokedTokensCount = 0;
+      for (const record of Object.values(state.apiTokens)) {
+        if (record.shopDomain === domain && !record.revokedAt) {
+          record.revokedAt = now;
+          revokedTokensCount += 1;
+        }
+      }
+      if (!existing) {
+        if (revokedTokensCount > 0) {
+          persist();
+        }
+        return { cleared: false, shopDomain: domain, revokedTokensCount };
+      }
       state.shops[domain] = {
         ...existing,
         accessToken: null,
+        refreshToken: null,
+        expiresAt: null,
+        refreshTokenExpiresAt: null,
+        billingCache: null,
         uninstalledAt: now,
         updatedAt: now,
       };
       persist();
-      return { cleared: true, shopDomain: domain, uninstalledAt: now };
+      return { cleared: true, shopDomain: domain, uninstalledAt: now, revokedTokensCount };
     },
 
     getPolicy(shopDomain) {
@@ -154,11 +173,42 @@ export function createMemoryStore({ persistPath } = {}) {
       return clone(record);
     },
 
-    getPlan(planId) {
+    getPlan(planId, shopDomain) {
       if (typeof planId !== "string" || !planId.trim()) {
         return null;
       }
-      return state.plans[planId] ? clone(state.plans[planId]) : null;
+      const record = state.plans[planId];
+      if (!record) {
+        return null;
+      }
+      if (shopDomain !== undefined && shopDomain !== null && String(shopDomain).trim() !== "") {
+        if (record.shopDomain !== normalizeDomain(shopDomain)) {
+          return null;
+        }
+      }
+      return clone(record);
+    },
+
+    claimPlanForCommit(shopDomain, planId) {
+      const domain = normalizeDomain(shopDomain);
+      const plan = state.plans[planId];
+      if (!plan || plan.shopDomain !== domain) {
+        return { claimed: false, status: "NOT_FOUND" };
+      }
+      if (plan.status === "COMMITTED" || plan.status === "COMMITTED_WITH_DRIFT") {
+        return { claimed: false, status: plan.status };
+      }
+      if (planLocks.has(planId)) {
+        return { claimed: false, status: "IN_PROGRESS" };
+      }
+      planLocks.add(planId);
+      return { claimed: true, status: plan.status };
+    },
+
+    releasePlanLock(shopDomain, planId) {
+      normalizeDomain(shopDomain);
+      planLocks.delete(planId);
+      return { released: true };
     },
 
     listPlans(shopDomain) {
@@ -190,11 +240,42 @@ export function createMemoryStore({ persistPath } = {}) {
       return clone(record);
     },
 
-    getSnapshot(snapshotId) {
+    getSnapshot(snapshotId, shopDomain) {
       if (typeof snapshotId !== "string" || !snapshotId.trim()) {
         return null;
       }
-      return state.snapshots[snapshotId] ? clone(state.snapshots[snapshotId]) : null;
+      const record = state.snapshots[snapshotId];
+      if (!record) {
+        return null;
+      }
+      if (shopDomain !== undefined && shopDomain !== null && String(shopDomain).trim() !== "") {
+        if (record.shopDomain !== normalizeDomain(shopDomain)) {
+          return null;
+        }
+      }
+      return clone(record);
+    },
+
+    claimSnapshotForRollback(shopDomain, snapshotId) {
+      const domain = normalizeDomain(shopDomain);
+      const snapshot = state.snapshots[snapshotId];
+      if (!snapshot || snapshot.shopDomain !== domain) {
+        return { claimed: false, status: "NOT_FOUND" };
+      }
+      if (snapshot.status === "ROLLED_BACK") {
+        return { claimed: false, status: "ROLLED_BACK" };
+      }
+      if (snapshotLocks.has(snapshotId)) {
+        return { claimed: false, status: "IN_PROGRESS" };
+      }
+      snapshotLocks.add(snapshotId);
+      return { claimed: true, status: snapshot.status };
+    },
+
+    releaseSnapshotLock(shopDomain, snapshotId) {
+      normalizeDomain(shopDomain);
+      snapshotLocks.delete(snapshotId);
+      return { released: true };
     },
 
     listSnapshots(shopDomain) {
@@ -226,11 +307,20 @@ export function createMemoryStore({ persistPath } = {}) {
       return clone(record);
     },
 
-    getReceipt(receiptId) {
+    getReceipt(receiptId, shopDomain) {
       if (typeof receiptId !== "string" || !receiptId.trim()) {
         return null;
       }
-      return state.receipts[receiptId] ? clone(state.receipts[receiptId]) : null;
+      const record = state.receipts[receiptId];
+      if (!record) {
+        return null;
+      }
+      if (shopDomain !== undefined && shopDomain !== null && String(shopDomain).trim() !== "") {
+        if (record.shopDomain !== normalizeDomain(shopDomain)) {
+          return null;
+        }
+      }
+      return clone(record);
     },
 
     listReceipts(shopDomain) {
