@@ -47,8 +47,8 @@ The `shopfoil-mcp` CLI speaks JSON-RPC 2.0 over stdio and exposes 9 tools agains
 | `shopfoil_preview_discount_plan` | Dry-run discount code creation or percentage updates |
 | `shopfoil_preview_content_patch` | Dry-run Shopify page updates and URL redirect creation |
 | `shopfoil_commit_plan` | Execute an eligible plan: snapshot -> mutate -> independent read-back -> Ed25519 receipt |
-| `shopfoil_rollback_snapshot` | Restore exact pre-write snapshot state, verify via read-back, and sign rollback receipt |
-| `shopfoil_verify_receipt` | Offline cryptographic verification of a `shopfoil.receipt.v1` Ed25519 receipt |
+| `shopfoil_rollback_snapshot` | Restore exact pre-write snapshot state, verify via read-back, and sign rollback receipt (`force: true` requires a Shopify Admin human session; MCP API tokens return HTTP `403 ADMIN_SESSION_REQUIRED`) |
+| `shopfoil_verify_receipt` | Verify a `shopfoil.receipt.v1` Ed25519 receipt (live backend uses the trusted server key; offline verification uses the exported JSON receipt and store public key from `GET /api/overview`) |
 | `shopfoil_list_audit_trail` | Inspect recent plans, snapshots, and signed execution/rollback receipts |
 
 ## Default Guardrail Policy
@@ -70,7 +70,10 @@ Every check fails closed (`DENY`) on missing, `NaN`, negative, or malformed nume
 
 ## Shopify API Contract and v1 Scope Boundaries
 
-- **GraphQL-only (`2026-10`)**: uses `productVariantsBulkUpdate`, `productUpdate`, `metafieldsSet`, `discountCodeBasicCreate`, `discountCodeBasicUpdate`, `pageUpdate`, and `urlRedirectCreate` with leaky-bucket `throttleStatus` tracking. Zero deprecated REST Admin API calls.
+- **GraphQL-only (`2026-10`)**: uses `productVariantsBulkUpdate`, `productUpdate`, `metafieldsSet`, `metafieldsDelete`, `discountCodeBasicCreate`, `discountCodeBasicUpdate`, `discountCodeDeactivate`, `discountCodeActivate`, `pageUpdate`, `urlRedirectCreate`, `urlRedirectUpdate`, and `urlRedirectDelete` with leaky-bucket `throttleStatus` tracking. Zero deprecated REST Admin API calls.
+- **Rollback semantics**: rolling back a ShopFoil-created discount code deactivates (`EXPIRED`) it rather than hard-deleting it from Shopify history. Force rollback (`force: true` when live state drifted after commit) requires a Shopify Admin human session; MCP API tokens receive HTTP `403 ADMIN_SESSION_REQUIRED`.
+- **Receipt verification**: in live remote mode, `shopfoil_verify_receipt` verifies against the ShopFoil backend using the trusted server key. Offline verification uses the exported receipt JSON and the store public key returned by `GET /api/overview`.
+- **Protected tags vs storewide discounts**: protected tags and collections block direct variant price and product catalog mutations on tagged products routed through ShopFoil. Storewide discount codes are governed by Max discount % and optional human approval.
 - **Zero-PCD OAuth scopes (4)**:
   - `write_products`
   - `write_discounts`
@@ -81,6 +84,7 @@ Every check fails closed (`DENY`) on missing, `NaN`, negative, or malformed nume
 - **Explicit v1 exclusions**:
   - `write_themes` is deferred to v2 because Shopify requires a Protected Scope Exemption review for theme writes.
   - Orders and Customers scopes are intentionally excluded in v1 so ShopFoil holds zero Protected Customer Data (zero-PII posture).
+- **Deployment model**: hosted production runs on Cloudflare Workers + D1 (`apps/cloudflare-worker/`). The root `render.yaml` and `Dockerfile` are self-hosting templates for running the standalone Node.js server (`apps/shopify-admin/server.mjs`).
 
 ## Repository Layout
 

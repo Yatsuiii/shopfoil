@@ -4,9 +4,6 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ShopFoil | Shopify Admin Guardrails &amp; Rollback Ledger</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" />
   <!--SHOPFOIL_APP_BRIDGE-->
   <link rel="stylesheet" href="/styles.css" />
   <!--SHOPFOIL_BOOT-->
@@ -85,11 +82,12 @@
 
       <div class="p-page-actions">
         <button id="btn-refresh" type="button" class="p-btn p-btn-secondary">Refresh</button>
+        <button id="btn-new-preview" type="button" class="p-btn p-btn-primary">New dry-run preview</button>
         <div id="simulate-menu-wrap" class="p-popover-wrap hidden">
           <button
             id="btn-simulate-menu"
             type="button"
-            class="p-btn p-btn-primary"
+            class="p-btn p-btn-secondary"
             aria-haspopup="menu"
             aria-expanded="false"
             aria-controls="simulate-popover"
@@ -240,7 +238,7 @@
             <div>
               <h2 class="p-section-title">Execution snapshots &amp; signed receipts</h2>
               <p class="p-section-desc">
-                Every committed write captures a pre-write snapshot, verifies applied values via independent GraphQL read-back, and signs an Ed25519 receipt.
+                Every committed write captures a pre-write snapshot, verifies applied values via independent GraphQL read-back, and signs an Ed25519 receipt. Rolling back a ShopFoil-created discount code deactivates (EXPIRED) it rather than hard-deleting it from Shopify history.
               </p>
             </div>
             <span id="snapshots-count-label" class="p-muted mono">0 snapshots</span>
@@ -309,10 +307,10 @@
                 <label class="p-field">
                   <span class="p-field-label">Minimum price floor</span>
                   <div class="p-input-group">
-                    <span class="p-input-affix p-input-prefix">USD</span>
+                    <span class="p-input-affix p-input-prefix">store currency</span>
                     <input type="number" name="minPriceUsd" min="0.01" step="0.01" required class="p-input mono" />
                   </div>
-                  <span class="p-field-help">Stored in cents. Prevents accidental $0.00 or sub-floor pricing.</span>
+                  <span class="p-field-help">Stored in minor units (cents). Prevents accidental 0.00 or sub-floor pricing.</span>
                 </label>
 
                 <label class="p-field">
@@ -401,7 +399,7 @@
                 <label class="p-field">
                   <span class="p-field-label">Protected product tags</span>
                   <input type="text" name="protectedTags" class="p-input mono" placeholder="vip-locked, map-enforced, do-not-discount" />
-                  <span class="p-field-help">Comma-separated tags blocked from automated agent edits.</span>
+                  <span class="p-field-help">Protected tags and collections block direct variant price and product catalog mutations on tagged products routed through ShopFoil. Storewide discount codes are governed by Max discount % and optional human approval.</span>
                 </label>
 
                 <label class="p-field">
@@ -530,7 +528,7 @@
             <div class="p-pricing-header p-pricing-header-row">
               <div>
                 <h2 class="p-section-title">Shopify App Pricing</h2>
-                <p class="p-section-desc">Free dry-run previews and guardrail rules, or Pro ($29/mo with a 14-day free trial) billed natively through Shopify for guarded live commits and 1-click rollbacks.</p>
+                <p class="p-section-desc">Free dry-run previews and guardrail rules, or Pro ($29/mo via Shopify App Pricing, 14-day free trial for eligible stores) billed natively through Shopify for guarded live commits and 1-click rollbacks.</p>
               </div>
               <button type="button" id="btn-manage-billing" class="p-btn p-btn-secondary hidden">Manage billing</button>
             </div>
@@ -601,11 +599,130 @@
             <tbody id="rollback-conflict-tbody"></tbody>
           </table>
         </div>
+        <p class="p-field-help p-modal-note">
+          Note: Rolling back a ShopFoil-created discount code deactivates (EXPIRED) it rather than hard-deleting it from Shopify history.
+        </p>
       </div>
       <div class="p-modal-footer">
         <button type="button" id="btn-rollback-modal-cancel" class="p-btn p-btn-secondary">Cancel</button>
         <div class="p-modal-footer-right">
           <button type="button" id="btn-rollback-modal-force" class="p-btn p-btn-critical">Force rollback anyway</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Polaris New Dry-Run Preview Modal (available in live and demo modes) -->
+  <div id="live-preview-modal" class="p-modal hidden" role="dialog" aria-modal="true" aria-labelledby="live-preview-title">
+    <div class="p-modal-backdrop" data-close-preview-modal="true"></div>
+    <div class="p-modal-card p-modal-card-sm">
+      <div class="p-modal-head">
+        <div>
+          <h3 id="live-preview-title" class="p-section-title">New dry-run preview</h3>
+          <p class="p-section-desc">Evaluate a proposed change against live store state and guardrails (0 writes executed).</p>
+        </div>
+        <button type="button" id="btn-preview-modal-close" class="p-icon-btn" aria-label="Close new dry-run preview modal">
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+            <path d="M5.5 5.5l9 9M14.5 5.5l-9 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+      <form id="live-preview-form" class="p-modal-body p-form-stack" novalidate>
+        <div id="live-preview-error" class="p-banner p-banner-critical hidden" role="alert"></div>
+
+        <label class="p-field">
+          <span class="p-field-label">Operation</span>
+          <select id="preview-operation-select" name="operation" class="p-input">
+            <option value="price_update">Price update</option>
+            <option value="discount_plan">Discount code</option>
+          </select>
+        </label>
+
+        <div id="preview-fields-price" class="p-form-stack">
+          <label class="p-field">
+            <span class="p-field-label">Store variant</span>
+            <select id="preview-variant-select" name="variantSelect" class="p-input">
+              <option value="__manual__">Enter Variant GID manually...</option>
+            </select>
+            <span id="preview-variant-help" class="p-field-help">Select a store variant or choose manual entry to paste a Shopify ProductVariant GID.</span>
+          </label>
+
+          <label id="preview-manual-gid-wrap" class="p-field">
+            <span class="p-field-label">Variant GID</span>
+            <input
+              type="text"
+              id="preview-variant-gid"
+              name="variantGid"
+              class="p-input mono"
+              placeholder="gid://shopify/ProductVariant/1234567890"
+            />
+          </label>
+
+          <label class="p-field">
+            <span class="p-field-label">Target price</span>
+            <div class="p-input-group">
+              <span class="p-input-affix p-input-prefix">store currency</span>
+              <input
+                type="number"
+                id="preview-target-price"
+                name="targetPrice"
+                class="p-input mono"
+                min="0"
+                step="0.01"
+                placeholder="19.99"
+              />
+            </div>
+            <span class="p-field-help">Converted to integer minor units (cents) before policy evaluation.</span>
+          </label>
+        </div>
+
+        <div id="preview-fields-discount" class="p-form-stack hidden">
+          <label class="p-field">
+            <span class="p-field-label">Discount code</span>
+            <input
+              type="text"
+              id="preview-discount-code"
+              name="discountCode"
+              class="p-input mono"
+              placeholder="SPRING15"
+              maxlength="64"
+            />
+          </label>
+
+          <label class="p-field">
+            <span class="p-field-label">Title (optional)</span>
+            <input
+              type="text"
+              id="preview-discount-title"
+              name="discountTitle"
+              class="p-input"
+              placeholder="Spring promo 15% off"
+              maxlength="120"
+            />
+          </label>
+
+          <label class="p-field">
+            <span class="p-field-label">Percentage off</span>
+            <div class="p-input-group">
+              <input
+                type="number"
+                id="preview-discount-pct"
+                name="discountPct"
+                class="p-input mono"
+                min="0"
+                max="100"
+                step="1"
+                placeholder="15"
+              />
+              <span class="p-input-affix">%</span>
+            </div>
+          </label>
+        </div>
+      </form>
+      <div class="p-modal-footer">
+        <button type="button" id="btn-preview-modal-cancel" class="p-btn p-btn-secondary">Cancel</button>
+        <div class="p-modal-footer-right">
+          <button type="submit" form="live-preview-form" id="btn-preview-submit" class="p-btn p-btn-primary">Run dry-run preview</button>
         </div>
       </div>
     </div>

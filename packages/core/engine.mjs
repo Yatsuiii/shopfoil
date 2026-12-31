@@ -1039,7 +1039,78 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
     return activeStore.setPolicy(domain, merged);
   }
 
-  async function previewPlan({ shopDomain, actor = "agent", operation, inputs }) {
+  function stripCommittingMeta(planObj) {
+    if (!planObj || typeof planObj !== "object") {
+      return planObj;
+    }
+    const copy = { ...planObj };
+    delete copy.preCommitStatus;
+    delete copy.committingStartedAt;
+    return copy;
+  }
+
+  async function buildRollingPriceBaselines(domain) {
+    if (typeof activeStore.listSnapshots !== "function") {
+      return {};
+    }
+    const snapshots = await Promise.resolve(activeStore.listSnapshots(domain));
+    if (!Array.isArray(snapshots) || snapshots.length === 0) {
+      return {};
+    }
+    const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+    const earliestByVariant = new Map();
+    for (const snap of snapshots) {
+      if (!snap || snap.status === "ROLLED_BACK" || snap.status === "COMMITTING") {
+        continue;
+      }
+      const rawTs = snap.capturedAt || snap.createdAt;
+      const tsMs =
+        typeof rawTs === "string" || typeof rawTs === "number"
+          ? Date.parse(String(rawTs))
+          : Number.NaN;
+      if (!Number.isFinite(tsMs) || tsMs < cutoffMs) {
+        continue;
+      }
+      const entities = Array.isArray(snap.entities) ? snap.entities : [];
+      for (const entity of entities) {
+        if (!entity || entity.entityType !== "variant" || !entity.entityId) {
+          continue;
+        }
+        const priceCents = entity.before?.priceCents;
+        if (typeof priceCents !== "number" || !Number.isFinite(priceCents)) {
+          continue;
+        }
+        const existing = earliestByVariant.get(entity.entityId);
+        if (
+          !existing ||
+          tsMs < existing.tsMs ||
+          (tsMs === existing.tsMs && priceCents > existing.baselinePriceCents)
+        ) {
+          earliestByVariant.set(entity.entityId, {
+            baselinePriceCents: priceCents,
+            since: typeof rawTs === "string" ? rawTs : new Date(tsMs).toISOString(),
+            tsMs,
+          });
+        }
+      }
+    }
+    const baselines = {};
+    for (const [entityId, entry] of earliestByVariant.entries()) {
+      baselines[entityId] = {
+        baselinePriceCents: entry.baselinePriceCents,
+        since: entry.since,
+      };
+    }
+    return baselines;
+  }
+
+  async function previewPlan({
+    shopDomain,
+    actor = "agent",
+    operation,
+    inputs,
+    skipPersistIfEmpty = false,
+  }) {
     const domain = normalizeDomain(shopDomain);
     if (typeof operation !== "string" || !operation.trim()) {
       throw new TypeError("previewPlan requires a non-empty operation string");
@@ -1056,15 +1127,40 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
     const storedPolicy = await Promise.resolve(activeStore.getPolicy(domain));
     const policy = storedPolicy ? normalizePolicy(storedPolicy) : normalizePolicy(DEFAULT_POLICY);
     const policyHash = sha256Hex(canonicalStringify(policy));
-    const policyResult = evaluatePolicy(policy, diff);
+    const rollingBaselines =
+      diff.operation === "price_update" && changes.length > 0
+        ? await buildRollingPriceBaselines(domain)
+        : undefined;
+    const policyResult = evaluatePolicy(
+      policy,
+      diff,
+      rollingBaselines ? { rollingBaselines } : undefined,
+    );
     const status = decisionToPlanStatus(policyResult.decision);
-    const planId = `pln_${randomBytes(8).toString("hex")}`;
+    const actorName = typeof actor === "string" && actor.trim() ? actor.trim() : "agent";
     const now = new Date().toISOString();
+
+    if (skipPersistIfEmpty && changes.length === 0) {
+      return {
+        planId: null,
+        shopDomain: domain,
+        actor: actorName,
+        operation: diff.operation,
+        status,
+        decision: policyResult.decision,
+        policyResult,
+        diff,
+        policyHash,
+        createdAt: now,
+      };
+    }
+
+    const planId = `pln_${randomBytes(8).toString("hex")}`;
 
     const planRecord = {
       planId,
       shopDomain: domain,
-      actor: typeof actor === "string" && actor.trim() ? actor.trim() : "agent",
+      actor: actorName,
       operation: diff.operation,
       inputs: inputs ?? null,
       status,
@@ -1204,19 +1300,38 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
       }
 
       const latestPlan = (await Promise.resolve(activeStore.getPlan(plan.planId, domain))) ?? plan;
-      if (latestPlan.status === "COMMITTED" || latestPlan.status === "COMMITTED_WITH_DRIFT") {
+      const effectiveLatestStatus =
+        storeLockClaimed &&
+        latestPlan.status === "COMMITTING" &&
+        (latestPlan.preCommitStatus === "PLANNED" ||
+          latestPlan.preCommitStatus === "PENDING_APPROVAL")
+          ? latestPlan.preCommitStatus
+          : latestPlan.status;
+      if (
+        effectiveLatestStatus === "COMMITTED" ||
+        effectiveLatestStatus === "COMMITTED_WITH_DRIFT"
+      ) {
         return {
           committed: false,
           alreadyCommitted: true,
           planId: latestPlan.planId,
-          status: latestPlan.status,
+          status: effectiveLatestStatus,
           snapshotId: latestPlan.snapshotId,
           receiptId: latestPlan.receiptId,
           reason: "Plan is already committed or in progress",
           graphqlWritesExecuted: 0,
         };
       }
-      if (latestPlan.status === "DENIED" || latestPlan.decision === "DENY") {
+      if (effectiveLatestStatus === "DENIED" || latestPlan.decision === "DENY") {
+        if (storeLockClaimed && latestPlan.status === "COMMITTING") {
+          await Promise.resolve(
+            activeStore.savePlan({
+              ...stripCommittingMeta(latestPlan),
+              status: effectiveLatestStatus,
+              updatedAt: new Date().toISOString(),
+            }),
+          );
+        }
         return {
           committed: false,
           planId: latestPlan.planId,
@@ -1227,7 +1342,7 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
           graphqlWritesExecuted: 0,
         };
       }
-      if (latestPlan.status === "REJECTED") {
+      if (effectiveLatestStatus === "REJECTED") {
         return {
           committed: false,
           planId: latestPlan.planId,
@@ -1236,7 +1351,16 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
           graphqlWritesExecuted: 0,
         };
       }
-      if (latestPlan.status === "PENDING_APPROVAL" && !approver) {
+      if (effectiveLatestStatus === "PENDING_APPROVAL" && !approver) {
+        if (storeLockClaimed && latestPlan.status === "COMMITTING") {
+          await Promise.resolve(
+            activeStore.savePlan({
+              ...stripCommittingMeta(latestPlan),
+              status: effectiveLatestStatus,
+              updatedAt: new Date().toISOString(),
+            }),
+          );
+        }
         return {
           committed: false,
           planId: latestPlan.planId,
@@ -1247,147 +1371,185 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
           graphqlWritesExecuted: 0,
         };
       }
-      if (latestPlan.status !== "PLANNED" && latestPlan.status !== "PENDING_APPROVAL") {
+      if (effectiveLatestStatus !== "PLANNED" && effectiveLatestStatus !== "PENDING_APPROVAL") {
         return {
           committed: false,
           planId: latestPlan.planId,
-          status: latestPlan.status,
-          reason: `Plan status '${latestPlan.status}' is not eligible for commit`,
+          status: effectiveLatestStatus,
+          reason: `Plan status '${effectiveLatestStatus}' is not eligible for commit`,
           graphqlWritesExecuted: 0,
         };
       }
 
+      const preCommitStatus = effectiveLatestStatus;
+      let snapshotPersisted = false;
       const adapter = adapterFactory(domain);
       const actorName = typeof actor === "string" && actor.trim() ? actor.trim() : "agent";
 
-      // 1. Fetch live Shopify pre-write snapshot BEFORE any GraphQL mutation.
-      const rawSnapshot = await adapter.snapshotEntities(latestPlan.diff.changes);
-      const isEnvelope =
-        rawSnapshot !== null &&
-        typeof rawSnapshot === "object" &&
-        !Array.isArray(rawSnapshot) &&
-        Array.isArray(rawSnapshot.entities);
-      const rawEntities = isEnvelope
-        ? rawSnapshot.entities
-        : Array.isArray(rawSnapshot)
-          ? rawSnapshot
-          : [];
-      const snapshotOperation =
-        isEnvelope && typeof rawSnapshot.operation === "string" && rawSnapshot.operation.trim()
-          ? rawSnapshot.operation.trim()
-          : latestPlan.operation;
-      const snapshotCreatedAt =
-        isEnvelope && typeof rawSnapshot.capturedAt === "string" && rawSnapshot.capturedAt.trim()
-          ? rawSnapshot.capturedAt.trim()
-          : new Date().toISOString();
+      let isEnvelope;
+      let rawSnapshot;
+      let snapshotOperation;
+      let snapshotCreatedAt;
+      let livePolicy;
+      let livePolicyHash;
+      let recheck;
+      let enrichedEntities;
+      let snapshotId;
+      let snapshotHash;
+      let snapshotRecord;
 
-      // 2. Pre-commit CAS check: verify live Shopify state still matches previewed before values.
-      const casMismatches = checkPreCommitCas(latestPlan.diff.changes, rawEntities);
-      if (casMismatches.length > 0) {
-        await Promise.resolve(
-          activeStore.savePlan({
-            ...latestPlan,
+      try {
+        // 1. Fetch live Shopify pre-write snapshot BEFORE any GraphQL mutation.
+        rawSnapshot = await adapter.snapshotEntities(latestPlan.diff.changes);
+        isEnvelope =
+          rawSnapshot !== null &&
+          typeof rawSnapshot === "object" &&
+          !Array.isArray(rawSnapshot) &&
+          Array.isArray(rawSnapshot.entities);
+        const rawEntities = isEnvelope
+          ? rawSnapshot.entities
+          : Array.isArray(rawSnapshot)
+            ? rawSnapshot
+            : [];
+        snapshotOperation =
+          isEnvelope && typeof rawSnapshot.operation === "string" && rawSnapshot.operation.trim()
+            ? rawSnapshot.operation.trim()
+            : latestPlan.operation;
+        snapshotCreatedAt =
+          isEnvelope && typeof rawSnapshot.capturedAt === "string" && rawSnapshot.capturedAt.trim()
+            ? rawSnapshot.capturedAt.trim()
+            : new Date().toISOString();
+
+        // 2. Pre-commit CAS check: verify live Shopify state still matches previewed before values.
+        const casMismatches = checkPreCommitCas(latestPlan.diff.changes, rawEntities);
+        if (casMismatches.length > 0) {
+          await Promise.resolve(
+            activeStore.savePlan({
+              ...stripCommittingMeta(latestPlan),
+              status: "STALE_PLAN_CONFLICT",
+              updatedAt: new Date().toISOString(),
+            }),
+          );
+          return {
+            committed: false,
             status: "STALE_PLAN_CONFLICT",
-            updatedAt: new Date().toISOString(),
-          }),
+            conflict: true,
+            planId: latestPlan.planId,
+            mismatches: casMismatches,
+            reason: "Live Shopify state changed since preview; create a fresh preview before committing",
+            graphqlWritesExecuted: 0,
+          };
+        }
+
+        // 3. Live policy re-check against current store policy, rolling 24h baselines, and live tags/collections.
+        const storedLivePolicy = await Promise.resolve(activeStore.getPolicy(domain));
+        livePolicy = storedLivePolicy
+          ? normalizePolicy(storedLivePolicy)
+          : normalizePolicy(DEFAULT_POLICY);
+        livePolicyHash = sha256Hex(canonicalStringify(livePolicy));
+        const freshDiff = enrichDiffWithLiveTagsAndCollections(latestPlan.diff, rawEntities);
+        const rollingBaselines =
+          latestPlan.operation === "price_update"
+            ? await buildRollingPriceBaselines(domain)
+            : undefined;
+        recheck = evaluatePolicy(
+          livePolicy,
+          freshDiff,
+          rollingBaselines ? { rollingBaselines } : undefined,
         );
-        return {
-          committed: false,
-          status: "STALE_PLAN_CONFLICT",
-          conflict: true,
-          planId: latestPlan.planId,
-          mismatches: casMismatches,
-          reason: "Live Shopify state changed since preview; create a fresh preview before committing",
-          graphqlWritesExecuted: 0,
-        };
-      }
 
-      // 3. Live policy re-check against current store policy and live tags/collections.
-      const storedLivePolicy = await Promise.resolve(activeStore.getPolicy(domain));
-      const livePolicy = storedLivePolicy
-        ? normalizePolicy(storedLivePolicy)
-        : normalizePolicy(DEFAULT_POLICY);
-      const livePolicyHash = sha256Hex(canonicalStringify(livePolicy));
-      const freshDiff = enrichDiffWithLiveTagsAndCollections(latestPlan.diff, rawEntities);
-      const recheck = evaluatePolicy(livePolicy, freshDiff);
-
-      if (recheck.decision === "DENY") {
-        await Promise.resolve(
-          activeStore.savePlan({
-            ...latestPlan,
+        if (recheck.decision === "DENY") {
+          await Promise.resolve(
+            activeStore.savePlan({
+              ...stripCommittingMeta(latestPlan),
+              status: "DENIED",
+              decision: "DENY",
+              policy: livePolicy,
+              policyHash: livePolicyHash,
+              policyResult: recheck,
+              updatedAt: new Date().toISOString(),
+            }),
+          );
+          return {
+            committed: false,
+            planId: latestPlan.planId,
             status: "DENIED",
             decision: "DENY",
-            policy: livePolicy,
-            policyHash: livePolicyHash,
-            policyResult: recheck,
-            updatedAt: new Date().toISOString(),
-          }),
-        );
-        return {
-          committed: false,
-          planId: latestPlan.planId,
-          status: "DENIED",
-          decision: "DENY",
-          policy: recheck,
-          violations: recheck.violations,
-          reason: "Plan denied by live store guardrail policy; zero GraphQL writes executed",
-          graphqlWritesExecuted: 0,
-        };
-      }
+            policy: recheck,
+            violations: recheck.violations,
+            reason: "Plan denied by live store guardrail policy; zero GraphQL writes executed",
+            graphqlWritesExecuted: 0,
+          };
+        }
 
-      if (recheck.decision === "NEEDS_APPROVAL" && !approver) {
-        await Promise.resolve(
-          activeStore.savePlan({
-            ...latestPlan,
+        if (recheck.decision === "NEEDS_APPROVAL" && !approver) {
+          await Promise.resolve(
+            activeStore.savePlan({
+              ...stripCommittingMeta(latestPlan),
+              status: "PENDING_APPROVAL",
+              decision: "NEEDS_APPROVAL",
+              policy: livePolicy,
+              policyHash: livePolicyHash,
+              policyResult: recheck,
+              updatedAt: new Date().toISOString(),
+            }),
+          );
+          return {
+            committed: false,
+            planId: latestPlan.planId,
             status: "PENDING_APPROVAL",
             decision: "NEEDS_APPROVAL",
-            policy: livePolicy,
-            policyHash: livePolicyHash,
-            policyResult: recheck,
-            updatedAt: new Date().toISOString(),
-          }),
-        );
-        return {
-          committed: false,
+            policy: recheck,
+            violations: recheck.violations,
+            reason: "Human approval required in Shopify Admin",
+            graphqlWritesExecuted: 0,
+          };
+        }
+
+        // 4. Attach mutatedFields/expectedAfter and prepare pre-write snapshot record.
+        const enriched = enrichSnapshotWithMutatedMetadata(rawEntities, latestPlan.diff.changes);
+        enrichedEntities = enriched.enrichedEntities;
+        snapshotId = `snp_${randomBytes(8).toString("hex")}`;
+        snapshotHash = sha256Hex(canonicalStringify(enrichedEntities));
+
+        snapshotRecord = {
+          snapshotId,
           planId: latestPlan.planId,
-          status: "PENDING_APPROVAL",
-          decision: "NEEDS_APPROVAL",
-          policy: recheck,
-          violations: recheck.violations,
-          reason: "Human approval required in Shopify Admin",
-          graphqlWritesExecuted: 0,
+          shopDomain: domain,
+          operation: snapshotOperation,
+          ...(isEnvelope && rawSnapshot.version !== undefined ? { version: rawSnapshot.version } : {}),
+          capturedAt: snapshotCreatedAt,
+          status: "COMMITTING",
+          snapshotHash,
+          entities: enrichedEntities,
+          changes: latestPlan.diff.changes,
+          mutatedFields: enriched.mutatedFields,
+          expectedAfter: enriched.expectedAfter,
+          committedAfter: null,
+          actor: actorName,
+          approvedBy: approver,
+          createdAt: snapshotCreatedAt,
+          rolledBackAt: null,
+          rolledBackBy: null,
+          rollbackReceiptId: null,
+          rollbackVerified: null,
         };
+      } catch (err) {
+        if (storeLockClaimed && !snapshotPersisted) {
+          const reverted = stripCommittingMeta(latestPlan);
+          reverted.status = preCommitStatus;
+          reverted.updatedAt = new Date().toISOString();
+          try {
+            await Promise.resolve(activeStore.savePlan(reverted));
+          } catch {
+            // Preserve original error if reverting pre-commit plan status fails.
+          }
+        }
+        throw err;
       }
 
-      // 4. Attach mutatedFields/expectedAfter and durably persist pre-write snapshot BEFORE mutation.
-      const { enrichedEntities, mutatedFields, expectedAfter } =
-        enrichSnapshotWithMutatedMetadata(rawEntities, latestPlan.diff.changes);
-      const snapshotId = `snp_${randomBytes(8).toString("hex")}`;
-      const snapshotHash = sha256Hex(canonicalStringify(enrichedEntities));
-
-      const snapshotRecord = {
-        snapshotId,
-        planId: latestPlan.planId,
-        shopDomain: domain,
-        operation: snapshotOperation,
-        ...(isEnvelope && rawSnapshot.version !== undefined ? { version: rawSnapshot.version } : {}),
-        capturedAt: snapshotCreatedAt,
-        status: "ACTIVE",
-        snapshotHash,
-        entities: enrichedEntities,
-        changes: latestPlan.diff.changes,
-        mutatedFields,
-        expectedAfter,
-        committedAfter: null,
-        actor: actorName,
-        approvedBy: approver,
-        createdAt: snapshotCreatedAt,
-        rolledBackAt: null,
-        rolledBackBy: null,
-        rollbackReceiptId: null,
-        rollbackVerified: null,
-      };
-
+      // Persist pre-write snapshot BEFORE mutation; once started, never revert COMMITTING back to preCommitStatus.
+      snapshotPersisted = true;
       await Promise.resolve(activeStore.saveSnapshot(snapshotRecord));
       if (typeof activeStore.persistSnapshotImmediately === "function") {
         await activeStore.persistSnapshotImmediately(snapshotRecord);
@@ -1438,9 +1600,18 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
           await Promise.resolve(
             activeStore.saveSnapshot({
               ...snapshotRecord,
+              status: "PARTIAL_FAILURE",
               entities: partialFinalEntities,
               snapshotHash: partialSnapshotHash,
               committedAfter: partialCommittedAfter,
+            }),
+          );
+        } else {
+          await Promise.resolve(
+            activeStore.saveSnapshot({
+              ...snapshotRecord,
+              status: "PARTIAL_FAILURE",
+              committedAfter: null,
             }),
           );
         }
@@ -1491,7 +1662,7 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
         await Promise.resolve(activeStore.saveReceipt(receiptRecord));
         await Promise.resolve(
           activeStore.savePlan({
-            ...latestPlan,
+            ...stripCommittingMeta(latestPlan),
             status: "PARTIAL_FAILURE",
             policy: livePolicy,
             policyHash: livePolicyHash,
@@ -1570,6 +1741,7 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
       await Promise.resolve(
         activeStore.saveSnapshot({
           ...snapshotRecord,
+          status: "ACTIVE",
           entities: finalEntities,
           snapshotHash: finalSnapshotHash,
           committedAfter,
@@ -1624,7 +1796,7 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
       const finalStatus = verified ? "COMMITTED" : "COMMITTED_WITH_DRIFT";
       await Promise.resolve(
         activeStore.savePlan({
-          ...latestPlan,
+          ...stripCommittingMeta(latestPlan),
           status: finalStatus,
           policy: livePolicy,
           policyHash: livePolicyHash,
@@ -1667,9 +1839,14 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
     }
   }
 
-  function rejectPlan({ shopDomain, planId, rejectedBy = "merchant", reason = "Rejected by merchant" }) {
+  async function rejectPlan({
+    shopDomain,
+    planId,
+    rejectedBy = "merchant",
+    reason = "Rejected by merchant",
+  }) {
     const domain = normalizeDomain(shopDomain);
-    const plan = activeStore.getPlan(planId);
+    const plan = await Promise.resolve(activeStore.getPlan(planId, domain));
 
     if (!plan || plan.shopDomain !== domain) {
       return {
@@ -1677,15 +1854,6 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
         planId,
         status: "NOT_FOUND",
         reason: "Plan not found for shop",
-      };
-    }
-
-    if (plan.status === "COMMITTED" || plan.status === "COMMITTED_WITH_DRIFT") {
-      return {
-        rejected: false,
-        planId: plan.planId,
-        status: plan.status,
-        reason: "Cannot reject a plan that has already been committed",
       };
     }
 
@@ -1699,28 +1867,123 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
       };
     }
 
-    const updatedAt = new Date().toISOString();
-    const actorName =
-      typeof rejectedBy === "string" && rejectedBy.trim() ? rejectedBy.trim() : "merchant";
-    const safeReason =
-      typeof reason === "string" && reason.trim() ? reason.trim() : "Rejected by merchant";
+    if (plan.status === "COMMITTED" || plan.status === "COMMITTED_WITH_DRIFT") {
+      return {
+        rejected: false,
+        planId: plan.planId,
+        status: plan.status,
+        reason: "Cannot reject a plan that has already been committed",
+      };
+    }
 
-    activeStore.savePlan({
-      ...plan,
-      status: "REJECTED",
-      rejectedBy: actorName,
-      rejectionReason: safeReason,
-      updatedAt,
-    });
+    if (plan.status !== "PLANNED" && plan.status !== "PENDING_APPROVAL") {
+      return {
+        rejected: false,
+        planId: plan.planId,
+        status: plan.status,
+        reason: `Cannot reject a plan with status '${plan.status}'`,
+      };
+    }
 
-    return {
-      rejected: true,
-      planId: plan.planId,
-      status: "REJECTED",
-      rejectedBy: actorName,
-      reason: safeReason,
-      updatedAt,
-    };
+    if (inFlightPlans.has(plan.planId)) {
+      return {
+        rejected: false,
+        planId: plan.planId,
+        status: "IN_PROGRESS",
+        reason: "Plan commit is currently in progress",
+      };
+    }
+
+    let storeLockClaimed = false;
+    inFlightPlans.add(plan.planId);
+    try {
+      if (typeof activeStore.claimPlanForCommit === "function") {
+        const claimRes = await activeStore.claimPlanForCommit(domain, plan.planId, {
+          mode: "reject",
+        });
+        if (!claimRes || claimRes.claimed !== true) {
+          return {
+            rejected: false,
+            planId: plan.planId,
+            status: claimRes?.status || "IN_PROGRESS",
+            reason: claimRes?.reason || "Plan is already committed or in progress",
+          };
+        }
+        storeLockClaimed = true;
+      }
+
+      const latestPlan = await Promise.resolve(activeStore.getPlan(plan.planId, domain));
+      if (!latestPlan || latestPlan.shopDomain !== domain) {
+        return {
+          rejected: false,
+          planId: plan.planId,
+          status: "NOT_FOUND",
+          reason: "Plan not found for shop",
+        };
+      }
+
+      if (latestPlan.status === "REJECTED") {
+        return {
+          rejected: false,
+          alreadyRejected: true,
+          planId: latestPlan.planId,
+          status: "REJECTED",
+          reason: "Plan is already rejected",
+        };
+      }
+
+      if (latestPlan.status === "COMMITTED" || latestPlan.status === "COMMITTED_WITH_DRIFT") {
+        return {
+          rejected: false,
+          planId: latestPlan.planId,
+          status: latestPlan.status,
+          reason: "Cannot reject a plan that has already been committed",
+        };
+      }
+
+      if (latestPlan.status !== "PLANNED" && latestPlan.status !== "PENDING_APPROVAL") {
+        return {
+          rejected: false,
+          planId: latestPlan.planId,
+          status: latestPlan.status,
+          reason: `Cannot reject a plan with status '${latestPlan.status}'`,
+        };
+      }
+
+      const updatedAt = new Date().toISOString();
+      const actorName =
+        typeof rejectedBy === "string" && rejectedBy.trim() ? rejectedBy.trim() : "merchant";
+      const safeReason =
+        typeof reason === "string" && reason.trim() ? reason.trim() : "Rejected by merchant";
+
+      await Promise.resolve(
+        activeStore.savePlan({
+          ...stripCommittingMeta(latestPlan),
+          status: "REJECTED",
+          rejectedBy: actorName,
+          rejectionReason: safeReason,
+          updatedAt,
+        }),
+      );
+
+      return {
+        rejected: true,
+        planId: latestPlan.planId,
+        status: "REJECTED",
+        rejectedBy: actorName,
+        reason: safeReason,
+        updatedAt,
+      };
+    } finally {
+      if (storeLockClaimed && typeof activeStore.releasePlanLock === "function") {
+        try {
+          await activeStore.releasePlanLock(domain, plan.planId);
+        } catch {
+          // Ignore lock release failure after reject finishes.
+        }
+      }
+      inFlightPlans.delete(plan.planId);
+    }
   }
 
   async function rollbackSnapshot({
@@ -1751,6 +2014,21 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
         status: "ROLLED_BACK",
         rollbackReceiptId: snapshot.rollbackReceiptId,
         reason: "Snapshot has already been rolled back; refusing double-rollback",
+        graphqlWritesExecuted: 0,
+      };
+    }
+
+    if (
+      snapshot.status === "COMMITTING" ||
+      (snapshot.planId && inFlightPlans.has(snapshot.planId))
+    ) {
+      return {
+        rolledBack: false,
+        snapshotId: snapshot.snapshotId,
+        status: "COMMIT_IN_PROGRESS",
+        conflict: true,
+        reason:
+          "Commit is currently in progress for this snapshot; wait until commit completes before rolling back",
         graphqlWritesExecuted: 0,
       };
     }
@@ -1801,12 +2079,39 @@ export function createShopFoilEngine({ store, adapterFactory, signingKeys } = {}
         };
       }
 
+      if (
+        latestSnapshot.status === "COMMITTING" ||
+        (latestSnapshot.planId && inFlightPlans.has(latestSnapshot.planId))
+      ) {
+        return {
+          rolledBack: false,
+          snapshotId: latestSnapshot.snapshotId,
+          status: "COMMIT_IN_PROGRESS",
+          conflict: true,
+          reason:
+            "Commit is currently in progress for this snapshot; wait until commit completes before rolling back",
+          graphqlWritesExecuted: 0,
+        };
+      }
+
       const adapter = adapterFactory(domain);
       const actorName = typeof actor === "string" && actor.trim() ? actor.trim() : "merchant";
       const approver =
         typeof approvedBy === "string" && approvedBy.trim() ? approvedBy.trim() : null;
 
-      // 1. Pre-rollback CAS check: detect external edits made after commit unless force=true.
+      // 1. Pre-rollback CAS check: fail closed on unverified post-commit state and detect external edits unless force=true.
+      if (!force && !latestSnapshot.committedAfter) {
+        return {
+          rolledBack: false,
+          status: "ROLLBACK_CONFLICT",
+          conflict: true,
+          snapshotId: latestSnapshot.snapshotId,
+          mismatches: [],
+          reason:
+            "Post-commit state could not be verified; inspect live Shopify catalog in Shopify Admin before forcing rollback",
+          graphqlWritesExecuted: 0,
+        };
+      }
       if (!force && latestSnapshot.committedAfter) {
         let casMismatches = [];
         if (

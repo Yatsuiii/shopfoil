@@ -1,5 +1,106 @@
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
 const DEFAULT_DEMO_SHOP = "demo-store.myshopify.com";
 const DEFAULT_ACTOR = "mcp-agent";
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const LOCALHOST_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+function validateRemoteBaseUrl(baseUrl, { allowInsecureHttp } = {}) {
+  if (!baseUrl || typeof baseUrl !== "string" || !baseUrl.trim()) {
+    throw new Error("createRemoteBackend requires a non-empty baseUrl.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(baseUrl.trim());
+  } catch {
+    throw new Error(`Invalid ShopFoil remote URL: "${baseUrl}". Provide a valid https:// URL.`);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(
+      `Unsupported URL protocol "${parsed.protocol}" in "${baseUrl}". Use https:// (or http://localhost for local development).`
+    );
+  }
+  if (parsed.protocol === "http:") {
+    const hostname = parsed.hostname.toLowerCase();
+    const isLocalhost = LOCALHOST_HOSTNAMES.has(hostname);
+    const insecureAllowed =
+      allowInsecureHttp !== undefined
+        ? Boolean(allowInsecureHttp)
+        : process.env.SHOPFOIL_ALLOW_INSECURE_HTTP === "true";
+    if (!isLocalhost && !insecureAllowed) {
+      throw new Error(
+        `Refusing non-localhost insecure HTTP URL "${baseUrl}". Use https:// (or http://localhost for local development). Set SHOPFOIL_ALLOW_INSECURE_HTTP=true to allow insecure HTTP for development only.`
+      );
+    }
+  }
+  return baseUrl.trim().replace(/\/+$/, "");
+}
+
+function loadOrCreatePersistSigningKeys(persistPath, core) {
+  const keyFilePath = `${persistPath}.keys.json`;
+  if (existsSync(keyFilePath)) {
+    const raw = readFileSync(keyFilePath, "utf8");
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`Corrupt signing key sidecar file "${keyFilePath}": ${err.message}`);
+    }
+    if (
+      !parsed ||
+      typeof parsed.publicKeyPem !== "string" ||
+      !parsed.publicKeyPem.trim() ||
+      typeof parsed.privateKeyPem !== "string" ||
+      !parsed.privateKeyPem.trim() ||
+      typeof parsed.keyId !== "string" ||
+      !parsed.keyId.trim()
+    ) {
+      throw new Error(
+        `Invalid signing key sidecar file "${keyFilePath}": expected publicKeyPem, privateKeyPem, and keyId.`
+      );
+    }
+    return {
+      publicKeyPem: parsed.publicKeyPem,
+      privateKeyPem: parsed.privateKeyPem,
+      keyId: parsed.keyId
+    };
+  }
+
+  const generated = core.generateSigningKeyPair();
+  const dir = dirname(keyFilePath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = `${keyFilePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  const serialized = `${JSON.stringify(
+    {
+      publicKeyPem: generated.publicKeyPem,
+      privateKeyPem: generated.privateKeyPem,
+      keyId: generated.keyId
+    },
+    null,
+    2
+  )}\n`;
+  try {
+    writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
+    renameSync(tmpPath, keyFilePath);
+    try {
+      chmodSync(keyFilePath, 0o600);
+    } catch {
+      // Best effort on filesystems that do not support POSIX file modes.
+    }
+  } catch (err) {
+    try {
+      if (existsSync(tmpPath)) {
+        unlinkSync(tmpPath);
+      }
+    } catch {
+      // Ignore cleanup error while rethrowing write failure.
+    }
+    throw err;
+  }
+  return generated;
+}
 
 const PREVIEW_NOTICE =
   "Dry-run only. Never mutates Shopify. Returns a plan_id, before/after diff table, and policy verdict.";
@@ -295,7 +396,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "shopfoil_rollback_snapshot",
     description:
-      "Restore Shopify entities to the exact pre-write state stored in a ShopFoil snapshot, independently verify restored values via GraphQL read-back, and sign an Ed25519 rollback receipt. Refuses rollback if live Shopify state changed since commit unless force is explicitly set to true.",
+      "Restore Shopify entities to the exact pre-write state stored in a ShopFoil snapshot, independently verify restored values via GraphQL read-back, and sign an Ed25519 rollback receipt. Refuses rollback if live Shopify state changed since commit unless force is explicitly set to true. Note: force=true requires a Shopify Admin human session; MCP API tokens return HTTP 403 ADMIN_SESSION_REQUIRED.",
     inputSchema: {
       type: "object",
       properties: {
@@ -305,7 +406,7 @@ export const TOOL_DEFINITIONS = [
         },
         force: {
           type: "boolean",
-          description: "Optional override to force rollback even if live Shopify state changed since commit. Defaults to false."
+          description: "Optional override to force rollback even if live Shopify state changed since commit. Defaults to false. Requires a Shopify Admin human session (MCP API tokens return HTTP 403 ADMIN_SESSION_REQUIRED)."
         },
         actor: {
           type: "string",
@@ -328,7 +429,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "shopfoil_verify_receipt",
     description:
-      "Verify a ShopFoil Ed25519 execution or rollback receipt offline against its canonical payload hash and signing public key. Read-only; never mutates Shopify.",
+      "Verify a ShopFoil Ed25519 execution or rollback receipt against its canonical payload hash and signing public key. In live remote mode, verification runs against the ShopFoil backend using the trusted server key; offline verification uses the exported JSON receipt and store public key (available from GET /api/overview). Read-only; never mutates Shopify.",
     inputSchema: {
       type: "object",
       properties: {
@@ -775,14 +876,15 @@ function buildToolError(message, details = undefined) {
   };
 }
 
-export async function executeTool(backend, toolName, rawArgs = {}) {
+export async function executeTool(backend, toolName, rawArgs = {}, extra = {}) {
   const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+  const signal = extra && typeof extra === "object" ? extra.signal : undefined;
   const shopDomain = pick(args, "shop_domain", "shopDomain");
   const actor = pick(args, "actor") || DEFAULT_ACTOR;
 
   switch (toolName) {
     case "shopfoil_get_policy": {
-      const result = await backend.getPolicy({ shopDomain });
+      const result = await backend.getPolicy({ shopDomain, signal });
       const resolvedShop = result.shopDomain ?? shopDomain ?? null;
       const policy = result.policy ?? result;
       const payload = {
@@ -804,7 +906,8 @@ export async function executeTool(backend, toolName, rawArgs = {}) {
         shopDomain,
         actor,
         operation: "price_update",
-        inputs
+        inputs,
+        signal
       });
       return buildPreviewResponse(result);
     }
@@ -818,7 +921,8 @@ export async function executeTool(backend, toolName, rawArgs = {}) {
         shopDomain,
         actor,
         operation: "catalog_patch",
-        inputs
+        inputs,
+        signal
       });
       return buildPreviewResponse(result);
     }
@@ -834,7 +938,8 @@ export async function executeTool(backend, toolName, rawArgs = {}) {
         shopDomain,
         actor,
         operation: "discount_plan",
-        inputs
+        inputs,
+        signal
       });
       return buildPreviewResponse(result);
     }
@@ -850,7 +955,8 @@ export async function executeTool(backend, toolName, rawArgs = {}) {
         shopDomain,
         actor,
         operation: "content_patch",
-        inputs
+        inputs,
+        signal
       });
       return buildPreviewResponse(result);
     }
@@ -863,7 +969,8 @@ export async function executeTool(backend, toolName, rawArgs = {}) {
       const result = await backend.commitPlan({
         shopDomain,
         planId,
-        actor
+        actor,
+        signal
       });
       const isPartialFailure =
         result.partialFailure === true || result.status === "PARTIAL_FAILURE";
@@ -894,7 +1001,8 @@ export async function executeTool(backend, toolName, rawArgs = {}) {
         shopDomain,
         snapshotId,
         actor,
-        force
+        force,
+        signal
       });
       const payload = {
         ...result,
@@ -919,7 +1027,8 @@ export async function executeTool(backend, toolName, rawArgs = {}) {
         shopDomain,
         receipt,
         receiptId,
-        publicKeyPem
+        publicKeyPem,
+        signal
       });
       const payload = {
         ...result,
@@ -942,7 +1051,8 @@ export async function executeTool(backend, toolName, rawArgs = {}) {
       const result = await backend.listAuditTrail({
         shopDomain,
         kind,
-        limit
+        limit,
+        signal
       });
       const resolvedShop = result.shopDomain ?? result.shop_domain ?? shopDomain ?? null;
       const payload = {
@@ -1002,7 +1112,11 @@ export function createLocalBackend(options = {}) {
           core.createMemoryStore(
             options.persistPath ? { persistPath: options.persistPath } : {}
           );
-        const signingKeys = options.signingKeys ?? core.generateSigningKeyPair();
+        const signingKeys =
+          options.signingKeys ??
+          (options.persistPath
+            ? loadOrCreatePersistSigningKeys(options.persistPath, core)
+            : core.generateSigningKeyPair());
         const mockShopify =
           options.mockShopify ??
           shopify.createMockShopifyGraphQL({
@@ -1142,17 +1256,24 @@ export function createLocalBackend(options = {}) {
   };
 }
 
-export function createRemoteBackend({ baseUrl, token, shopDomain, fetchImpl = globalThis.fetch } = {}) {
-  if (!baseUrl || typeof baseUrl !== "string") {
-    throw new Error("createRemoteBackend requires a non-empty baseUrl.");
-  }
+export function createRemoteBackend(options = {}) {
+  const {
+    baseUrl,
+    token,
+    shopDomain,
+    fetchImpl = globalThis.fetch,
+    allowInsecureHttp
+  } = options;
   if (typeof fetchImpl !== "function") {
     throw new Error("createRemoteBackend requires a fetch implementation.");
   }
 
-  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const normalizedBase = validateRemoteBaseUrl(baseUrl, { allowInsecureHttp });
+  const rawTimeout = Number(options.requestTimeoutMs ?? process.env.SHOPFOIL_TIMEOUT_MS);
+  const timeoutMs =
+    Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_REQUEST_TIMEOUT_MS;
 
-  async function apiRequest(method, path, { body, shop, allowPolicyRefusal = false } = {}) {
+  async function apiRequest(method, path, { body, shop, allowPolicyRefusal = false, signal } = {}) {
     const activeShop = shop || shopDomain;
     const querySuffix =
       method === "GET" && activeShop ? `?shop=${encodeURIComponent(activeShop)}` : "";
@@ -1171,13 +1292,45 @@ export function createRemoteBackend({ baseUrl, token, shopDomain, fetchImpl = gl
       headers["Content-Type"] = "application/json";
     }
 
-    const response = await fetchImpl(url, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined
-    });
+    const controller = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = () => {
+      controller.abort(signal.reason);
+    };
+    if (signal) {
+      if (signal.aborted) {
+        controller.abort(signal.reason);
+      } else {
+        signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`ShopFoil API request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
 
-    const rawText = await response.text();
+    let response;
+    let rawText;
+    try {
+      response = await fetchImpl(url, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: controller.signal
+      });
+      rawText = await response.text();
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(`ShopFoil API request timed out after ${timeoutMs}ms`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
+    }
+
     let parsed = null;
     if (rawText) {
       try {
@@ -1215,8 +1368,8 @@ export function createRemoteBackend({ baseUrl, token, shopDomain, fetchImpl = gl
     mode: "remote",
     baseUrl: normalizedBase,
 
-    async getPolicy({ shopDomain: overrideShop } = {}) {
-      const data = await apiRequest("GET", "/api/policy", { shop: overrideShop });
+    async getPolicy({ shopDomain: overrideShop, signal } = {}) {
+      const data = await apiRequest("GET", "/api/policy", { shop: overrideShop, signal });
       if (data && data.policy) {
         return {
           shopDomain: data.shopDomain ?? overrideShop ?? shopDomain ?? null,
@@ -1229,9 +1382,10 @@ export function createRemoteBackend({ baseUrl, token, shopDomain, fetchImpl = gl
       };
     },
 
-    async previewPlan({ shopDomain: overrideShop, actor = DEFAULT_ACTOR, operation, inputs }) {
+    async previewPlan({ shopDomain: overrideShop, actor = DEFAULT_ACTOR, operation, inputs, signal }) {
       return apiRequest("POST", "/api/plans/preview", {
         shop: overrideShop,
+        signal,
         body: {
           shopDomain: overrideShop ?? shopDomain,
           actor,
@@ -1241,10 +1395,11 @@ export function createRemoteBackend({ baseUrl, token, shopDomain, fetchImpl = gl
       });
     },
 
-    async commitPlan({ shopDomain: overrideShop, planId, actor = DEFAULT_ACTOR, approvedBy }) {
+    async commitPlan({ shopDomain: overrideShop, planId, actor = DEFAULT_ACTOR, approvedBy, signal }) {
       return apiRequest("POST", `/api/plans/${encodeURIComponent(planId)}/commit`, {
         shop: overrideShop,
         allowPolicyRefusal: true,
+        signal,
         body: {
           shopDomain: overrideShop ?? shopDomain,
           planId,
@@ -1254,10 +1409,11 @@ export function createRemoteBackend({ baseUrl, token, shopDomain, fetchImpl = gl
       });
     },
 
-    async rollbackSnapshot({ shopDomain: overrideShop, snapshotId, actor = DEFAULT_ACTOR, force = false }) {
+    async rollbackSnapshot({ shopDomain: overrideShop, snapshotId, actor = DEFAULT_ACTOR, force = false, signal }) {
       return apiRequest("POST", `/api/snapshots/${encodeURIComponent(snapshotId)}/rollback`, {
         shop: overrideShop,
         allowPolicyRefusal: true,
+        signal,
         body: {
           shopDomain: overrideShop ?? shopDomain,
           snapshotId,
@@ -1267,9 +1423,10 @@ export function createRemoteBackend({ baseUrl, token, shopDomain, fetchImpl = gl
       });
     },
 
-    async verifyReceipt({ shopDomain: overrideShop, receipt, receiptId, publicKeyPem }) {
+    async verifyReceipt({ shopDomain: overrideShop, receipt, receiptId, publicKeyPem, signal }) {
       return apiRequest("POST", "/api/receipts/verify", {
         shop: overrideShop,
+        signal,
         body: {
           shopDomain: overrideShop ?? shopDomain,
           ...(receipt ? { receipt } : {}),
@@ -1279,8 +1436,8 @@ export function createRemoteBackend({ baseUrl, token, shopDomain, fetchImpl = gl
       });
     },
 
-    async listAuditTrail({ shopDomain: overrideShop, kind = "all", limit = 20 } = {}) {
-      const data = await apiRequest("GET", "/api/overview", { shop: overrideShop });
+    async listAuditTrail({ shopDomain: overrideShop, kind = "all", limit = 20, signal } = {}) {
+      const data = await apiRequest("GET", "/api/overview", { shop: overrideShop, signal });
       const allPlans = Array.isArray(data.plans) ? data.plans : [];
       const allSnapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
       const allReceipts = Array.isArray(data.receipts) ? data.receipts : [];

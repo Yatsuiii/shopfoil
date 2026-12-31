@@ -222,17 +222,21 @@ export function renderPrivacyPolicyHtml() {
       <h2>2. Store Operational Data Stored in Cloudflare D1</h2>
       <p>To enforce guardrails and support 1-click rollback for an installed store, ShopFoil stores only the following merchant-scoped operational records in Cloudflare D1:</p>
       <ul>
-        <li><strong>Store installation record:</strong> your <code>.myshopify.com</code> domain, granted OAuth scope list, and encrypted Shopify offline access and refresh tokens needed to execute approved Admin GraphQL calls.</li>
+        <li><strong>Store installation record:</strong> your <code>.myshopify.com</code> domain, granted OAuth scope list, encrypted Shopify offline access and refresh tokens needed to execute approved Admin GraphQL calls, install and uninstall timestamps, and a short-lived billing subscription status cache.</li>
+        <li><strong>Shopify staff user attribution IDs:</strong> Shopify staff user IDs formatted as <code>shopify-admin:&lt;userId&gt;</code>, recorded as <code>actor</code>, <code>approvedBy</code>, and <code>rejectedBy</code> on plans, approvals, rejections, snapshots, and receipts for audit accountability.</li>
         <li><strong>Guardrail policy settings:</strong> numeric price drop/increase caps, minimum price floor, batch limits, discount caps, human approval toggles, and protected product tags or collection handles.</li>
         <li><strong>Execution plans and pre-write snapshots:</strong> content-hashed before/after diffs and pre-write snapshots of targeted product variant prices, product metadata, discount rules, pages, and URL redirects.</li>
         <li><strong>Signed Ed25519 receipts:</strong> tamper-evident execution and rollback receipts binding policy hashes, snapshot hashes, diff hashes, and independent GraphQL read-back outcomes.</li>
         <li><strong>MCP API tokens:</strong> SHA-256 hashes, short prefixes, labels, and creation/revocation timestamps for Store MCP API tokens minted by the merchant. Raw token secrets are displayed once at creation and are never stored in plaintext.</li>
+        <li><strong>Short-lived OAuth state nonces (10 min TTL):</strong> random CSRF-protection state tokens paired with an HttpOnly cookie during OAuth installation, automatically expiring after 10 minutes.</li>
+        <li><strong>Webhook deduplication IDs (7 day TTL):</strong> Shopify <code>X-Shopify-Webhook-Id</code> delivery identifiers retained for 7 days to prevent duplicate replay processing of lifecycle and compliance webhooks.</li>
       </ul>
 
       <h2>3. Data Retention, Uninstall, and Deletion</h2>
       <ul>
-        <li><strong>Immediate uninstall token revocation:</strong> when you uninstall ShopFoil from Shopify Admin, Shopify sends the <code>app/uninstalled</code> webhook and ShopFoil immediately clears stored Shopify access and refresh tokens and revokes Store MCP API tokens for your store.</li>
-        <li><strong>Full store purge (<code>shop/redact</code>):</strong> within 48 hours of uninstall (when Shopify triggers the mandatory <code>shop/redact</code> compliance webhook), or earlier upon merchant email request, ShopFoil permanently deletes all store records from Cloudflare D1 (shop record, policies, plans, snapshots, receipts, and API tokens).</li>
+        <li><strong>Active-install retention:</strong> operational records (policies, plans, snapshots, receipts, staff attribution IDs, and active tokens) are retained while ShopFoil remains installed on your store to support your audit trail and 1-click rollback. Short-lived OAuth state nonces expire after 10 minutes, and webhook deduplication IDs expire after 7 days.</li>
+        <li><strong>Immediate uninstall token revocation:</strong> when you uninstall ShopFoil from Shopify Admin, Shopify sends the <code>app/uninstalled</code> webhook and ShopFoil immediately clears stored Shopify access and refresh tokens, clears the billing status cache, and revokes Store MCP API tokens for your store.</li>
+        <li><strong>Full store purge (<code>shop/redact</code>):</strong> operational records are permanently purged when Shopify delivers the mandatory <code>shop/redact</code> compliance webhook (approximately 48 hours after uninstall, within 30 days maximum), or earlier upon merchant email request.</li>
       </ul>
 
       <h2>4. Mandatory Shopify Compliance Webhooks</h2>
@@ -242,11 +246,19 @@ export function renderPrivacyPolicyHtml() {
         Because ShopFoil stores zero customer personal data, customer data requests and customer redaction webhooks are acknowledged with zero customer records held, while <code>shop/redact</code> purges all store operational data.
       </p>
 
-      <h2>5. Security, Routed-MCP Boundary, and Data Sharing</h2>
+      <h2>5. Security, Legal Basis, Merchant Rights, and Data Sharing</h2>
       <p>
         ShopFoil communicates exclusively with Shopify Admin over HTTPS using Shopify GraphQL Admin API <code>2026-10</code>, verifies embedded requests using App Bridge HS256 session tokens, and enforces strict <code>frame-ancestors</code> Content Security Policy headers.
         ShopFoil only intercepts, validates, snapshots, and verifies mutations routed through ShopFoil MCP or the ShopFoil API; edits performed outside ShopFoil (such as direct edits in Shopify Admin, third-party apps, or direct Shopify API clients) are not intercepted.
-        ShopFoil does not sell merchant data or share store data with third-party advertisers. Infrastructure hosting and database storage are provided by Cloudflare Workers and Cloudflare D1.
+      </p>
+      <p>
+        <strong>Infrastructure and telemetry:</strong> ShopFoil does not sell merchant data or share store data with third-party advertisers. Infrastructure hosting and database storage are provided by Cloudflare Workers and Cloudflare D1 at the global edge, which also process standard request telemetry and error logs required for security and reliability.
+      </p>
+      <p>
+        <strong>GDPR legal basis:</strong> we process merchant operational data and staff user attribution IDs on the basis of <em>contract performance</em> (providing the guardrails, diff previews, approvals, and rollbacks you install ShopFoil to run) and <em>legitimate interest in operational safety</em> (preventing unintended catalog edits, verifying mutation integrity, and blocking CSRF or webhook replay attacks).
+      </p>
+      <p>
+        <strong>Merchant rights:</strong> you may request access to, correction of, export of, objection to processing of, or deletion of your store's operational records (including associated staff attribution IDs) by emailing <a href="mailto:support@agentreceipts.tech">support@agentreceipts.tech</a> from the store owner email address.
       </p>
 
       <h2>6. Contact and Data Deletion Requests</h2>
@@ -296,8 +308,9 @@ npx shopfoil-mcp --setup claude-desktop</pre>
       <h2>3. Approving Plans, Rollbacks, and Routed-MCP Scope</h2>
       <ul>
         <li><strong>Approving or rejecting agent plans:</strong> changes exceeding approval thresholds pause in <em>Approvals &amp; Dry-Run Diffs</em> with zero GraphQL writes executed. API tokens cannot self-approve plans, access billing, modify guardrails, read or manage API tokens, or reject approvals. Inspect the before/after SKU diff in Shopify Admin and click <em>Approve &amp; apply</em> or <em>Reject</em>.</li>
-        <li><strong>1-click rollback:</strong> open <em>Snapshots &amp; 1-Click Rollback</em>, locate the committed snapshot, and click <em>1-click rollback</em>. ShopFoil restores the exact pre-write values via Shopify GraphQL Admin API <code>2026-10</code>, verifies restoration via independent GraphQL read-back, and issues a signed rollback receipt.</li>
-        <li><strong>Verifying receipts:</strong> click <em>Inspect receipt</em> and <em>Verify signature</em> to check the Ed25519 signature and payload hash, or download the JSON receipt for offline verification.</li>
+        <li><strong>Protected tags scope:</strong> protected tags (such as <code>vip-locked</code>, <code>map-enforced</code>, and <code>do-not-discount</code>) block direct variant price and product catalog mutations on tagged products. Storewide discount codes are governed separately by <code>maxDiscountPct</code> and optional human approval.</li>
+        <li><strong>1-click rollback:</strong> open <em>Snapshots &amp; 1-Click Rollback</em>, locate the committed snapshot, and click <em>1-click rollback</em>. ShopFoil restores the exact pre-write values via Shopify GraphQL Admin API <code>2026-10</code>, verifies restoration via independent GraphQL read-back, and issues a signed rollback receipt. Rolling back a ShopFoil-created discount code deactivates it (setting status to <code>EXPIRED</code>) rather than hard-deleting it from Shopify history.</li>
+        <li><strong>Verifying receipts:</strong> live <code>shopfoil_verify_receipt</code> calls verify against the ShopFoil backend using the trusted server key. Downloaded JSON receipts combined with your store public key (<code>GET /api/overview</code>) support independent offline Ed25519 verification.</li>
         <li><strong>Routed-MCP enforcement boundary:</strong> ShopFoil enforces guardrails, snapshots, and read-back verification only for mutations routed through ShopFoil MCP or the ShopFoil API. Direct edits made outside ShopFoil (including manual changes in Shopify Admin, other Shopify apps, or direct Shopify API clients) are not intercepted.</li>
       </ul>
 
@@ -343,6 +356,11 @@ export function renderTermsOfServiceHtml() {
         You are responsible for configuring guardrail thresholds appropriate for your store, safeguarding Store MCP API tokens minted for your agents, and reviewing plans before clicking <em>Approve &amp; apply</em>.
         ShopFoil evaluates deterministic rules before mutation and captures pre-write snapshots for rollback, but merchants remain solely responsible for their catalog pricing, discounts, content, and legal compliance.
       </p>
+      <ul>
+        <li><strong>Protected tags and discount codes:</strong> protected tags (<code>vip-locked</code>, <code>map-enforced</code>, <code>do-not-discount</code>) block direct variant price and product catalog mutations on tagged products, while storewide discount codes are governed by <code>maxDiscountPct</code> and optional human approval.</li>
+        <li><strong>Discount rollback behavior:</strong> rolling back a ShopFoil-created discount code deactivates it (<code>EXPIRED</code>) rather than hard-deleting it from Shopify history.</li>
+        <li><strong>Receipt verification:</strong> live <code>shopfoil_verify_receipt</code> verifies against the ShopFoil backend using the trusted server key, while downloaded JSON receipts combined with the store public key (<code>GET /api/overview</code>) support independent offline Ed25519 verification.</li>
+      </ul>
 
       <h2>3. Billing, Free Tier, and 14-Day Free Trial (Shopify App Pricing)</h2>
       <p>

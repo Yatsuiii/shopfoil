@@ -7,7 +7,31 @@ const SUPPORTED_OPERATIONS = new Set([
   "content_patch",
 ]);
 
-const MAX_NODES_BATCH_SIZE = 250;
+const MAX_VARIANT_READ_BATCH_SIZE = 25;
+const MAX_PRODUCT_READ_BATCH_SIZE = 10;
+const MAX_MUTATION_BATCH_SIZE = 250;
+const VALID_PRODUCT_STATUSES = new Set(["ACTIVE", "DRAFT", "ARCHIVED", "UNLISTED"]);
+
+const LIST_SAMPLE_CATALOG_QUERY = `
+  query ShopFoilListSampleCatalog($first: Int!) {
+    products(first: $first) {
+      nodes {
+        id
+        title
+        status
+        tags
+        variants(first: 5) {
+          nodes {
+            id
+            title
+            sku
+            price
+          }
+        }
+      }
+    }
+  }
+`;
 
 const READ_VARIANTS_QUERY = `
   query ShopFoilReadVariants($ids: [ID!]!) {
@@ -794,7 +818,7 @@ export function createShopifyOperationsAdapter(graphqlClient) {
     const map = new Map();
     const paginatedCollectionsByProduct = new Map();
 
-    for (const batch of chunkArray(uniqueIds, MAX_NODES_BATCH_SIZE)) {
+    for (const batch of chunkArray(uniqueIds, MAX_VARIANT_READ_BATCH_SIZE)) {
       const { data } = await graphqlClient.query(READ_VARIANTS_QUERY, {
         ids: batch,
       });
@@ -826,7 +850,7 @@ export function createShopifyOperationsAdapter(graphqlClient) {
       return new Map();
     }
     const map = new Map();
-    for (const batch of chunkArray(uniqueIds, MAX_NODES_BATCH_SIZE)) {
+    for (const batch of chunkArray(uniqueIds, MAX_PRODUCT_READ_BATCH_SIZE)) {
       const { data } = await graphqlClient.query(READ_PRODUCTS_QUERY, {
         ids: batch,
       });
@@ -899,17 +923,34 @@ export function createShopifyOperationsAdapter(graphqlClient) {
     }
 
     if (operation === "price_update") {
-      const variantIds = inputs.map((item) => item.variantId);
+      const seenVariantIds = new Set();
+      const variantIds = [];
+      for (const item of inputs) {
+        const id = typeof item?.variantId === "string" ? item.variantId.trim() : "";
+        if (!id) {
+          const err = new Error("variantId must be a non-empty string");
+          err.statusCode = 400;
+          throw err;
+        }
+        if (seenVariantIds.has(id)) {
+          const err = new Error(`Duplicate variantId in single price_update plan: ${id}`);
+          err.statusCode = 400;
+          throw err;
+        }
+        seenVariantIds.add(id);
+        variantIds.push(id);
+      }
       const variantMap = await fetchVariantsById(variantIds);
       const changes = [];
 
       for (const item of inputs) {
-        const variant = variantMap.get(item.variantId);
+        const variantId = item.variantId.trim();
+        const variant = variantMap.get(variantId);
         if (!variant) {
-          throw new Error(`Shopify variant not found: ${item.variantId}`);
+          throw new Error(`Shopify variant not found: ${variantId}`);
         }
         if (typeof item.priceCents !== "number" || !Number.isFinite(item.priceCents)) {
-          throw new Error(`priceCents must be a finite number for ${item.variantId}`);
+          throw new Error(`priceCents must be a finite number for ${variantId}`);
         }
         const before = moneyStringToCents(variant.price);
         const after = Math.round(item.priceCents);
@@ -969,6 +1010,14 @@ export function createShopifyOperationsAdapter(graphqlClient) {
           });
         }
         if (item.status !== undefined) {
+          const normalizedStatus = String(item.status).trim().toUpperCase();
+          if (!VALID_PRODUCT_STATUSES.has(normalizedStatus)) {
+            const err = new Error(
+              `Invalid product status "${item.status}". Expected one of: ${[...VALID_PRODUCT_STATUSES].join(", ")}`
+            );
+            err.statusCode = 400;
+            throw err;
+          }
           changes.push({
             entityType: "product",
             entityId: product.id,
@@ -977,7 +1026,7 @@ export function createShopifyOperationsAdapter(graphqlClient) {
             collectionHandles,
             field: "status",
             before: product.status,
-            after: String(item.status).toUpperCase(),
+            after: normalizedStatus,
           });
         }
         if (item.tags !== undefined) {
@@ -1541,7 +1590,7 @@ export function createShopifyOperationsAdapter(graphqlClient) {
           id: c.entityId,
           price: centsToMoneyString(c.after),
         }));
-        for (const batch of chunkArray(variantsInput, MAX_NODES_BATCH_SIZE)) {
+        for (const batch of chunkArray(variantsInput, MAX_MUTATION_BATCH_SIZE)) {
           const { data } = await graphqlClient.query(
             PRODUCT_VARIANTS_BULK_UPDATE_MUTATION,
             { productId, variants: batch }
@@ -2222,7 +2271,7 @@ export function createShopifyOperationsAdapter(graphqlClient) {
         price:
           e.before?.price ?? centsToMoneyString(e.before?.priceCents ?? 0),
       }));
-      for (const batch of chunkArray(variantsInput, MAX_NODES_BATCH_SIZE)) {
+      for (const batch of chunkArray(variantsInput, MAX_MUTATION_BATCH_SIZE)) {
         const { data } = await graphqlClient.query(
           PRODUCT_VARIANTS_BULK_UPDATE_MUTATION,
           { productId, variants: batch }
@@ -2286,7 +2335,7 @@ export function createShopifyOperationsAdapter(graphqlClient) {
       userErrors.push(...(res.userErrors ?? []));
       restoredCount += (res.metafields ?? []).length;
     }
-    for (const batch of chunkArray(mfsToDelete, MAX_NODES_BATCH_SIZE)) {
+    for (const batch of chunkArray(mfsToDelete, MAX_MUTATION_BATCH_SIZE)) {
       const { data } = await graphqlClient.query(METAFIELDS_DELETE_MUTATION, {
         metafields: batch,
       });
@@ -2805,7 +2854,48 @@ export function createShopifyOperationsAdapter(graphqlClient) {
     };
   }
 
+  async function listSampleCatalog(limit = 10) {
+    const rawLimit = Number(limit);
+    const parsed = Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 10;
+    const clamped = Math.max(1, Math.min(25, parsed));
+    const { data } = await graphqlClient.query(LIST_SAMPLE_CATALOG_QUERY, {
+      first: clamped,
+    });
+    const nodes = Array.isArray(data?.products?.nodes) ? data.products.nodes : [];
+    const products = nodes.map((p) => ({
+      id: p.id,
+      title: p.title,
+      status: p.status,
+      tags: [...(p.tags ?? [])],
+      variants: (p.variants?.nodes ?? []).map((v) => ({
+        id: v.id,
+        title: v.title,
+        sku: v.sku ?? null,
+        price: v.price,
+        priceCents: moneyStringToCents(v.price),
+      })),
+    }));
+    const variants = [];
+    for (const p of products) {
+      for (const v of p.variants) {
+        variants.push({
+          productId: p.id,
+          productTitle: p.title,
+          variantId: v.id,
+          title: v.title,
+          sku: v.sku,
+          price: v.price,
+          priceCents: v.priceCents,
+          status: p.status,
+          tags: [...p.tags],
+        });
+      }
+    }
+    return { products, variants };
+  }
+
   return {
+    listSampleCatalog,
     readTargets,
     snapshotEntities,
     applyChanges,

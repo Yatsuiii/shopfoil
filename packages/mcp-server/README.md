@@ -15,7 +15,7 @@ npx -y shopfoil-mcp --demo
 Optional demo flags:
 - `--shop <domain>`: override the simulated store domain (default `demo-store.myshopify.com`)
 - `--fault <mode>`: inject simulator faults (`silent_price_drift`, `partial_user_error`, or `throttle_once`)
-- `--persist <path>`: persist demo plans, snapshots, and receipts to a local JSON file
+- `--persist <path>`: persist demo plans, snapshots, and receipts to a local JSON file (signing keys are persisted in a `<path>.keys.json` sidecar written with mode `0o600` so receipts verify across restarts)
 
 ## Client Setup (`--setup`)
 
@@ -44,7 +44,14 @@ SHOPFOIL_TOKEN=sf_your_token_here \
 npx -y shopfoil-mcp
 ```
 
-API tokens can preview plans, commit `ALLOW` plans, verify receipts, and roll back snapshots, but they cannot self-approve `PENDING_APPROVAL` plans. Human approval is enforced in Shopify Admin.
+API tokens can preview plans, commit `ALLOW` plans, verify receipts, and run standard conflict-checked rollbacks, but they cannot self-approve `PENDING_APPROVAL` plans or force rollback over drift. Human approval and `force: true` rollback are enforced in Shopify Admin (API tokens receive HTTP `403 ADMIN_SESSION_REQUIRED`).
+
+Environment variables for remote mode:
+- `SHOPFOIL_URL` (required): ShopFoil backend base URL. `https://` is required for all non-localhost hosts; `http://localhost`, `http://127.0.0.1`, and `http://[::1]` are permitted for local development.
+- `SHOPFOIL_TOKEN`: Bearer API token created in ShopFoil Admin.
+- `SHOPFOIL_SHOP` (optional): default Shopify store domain override.
+- `SHOPFOIL_TIMEOUT_MS` (optional): HTTP request timeout in milliseconds (default `30000`).
+- `SHOPFOIL_ALLOW_INSECURE_HTTP` (optional): set to `true` to allow non-localhost `http://` URLs for development only.
 
 ## 9 Plan-First MCP Tools
 
@@ -56,8 +63,8 @@ API tokens can preview plans, commit `ALLOW` plans, verify receipts, and roll ba
 | `shopfoil_preview_discount_plan` | No | Dry-run basic discount code creation or percentage updates |
 | `shopfoil_preview_content_patch` | No | Dry-run storefront page edits and URL redirect creations |
 | `shopfoil_commit_plan` | Only on eligible plans | Snapshot before-state, mutate via GraphQL, verify via independent read-back, and sign an Ed25519 receipt |
-| `shopfoil_rollback_snapshot` | Yes (restore) | Restore exact pre-write snapshot state, verify via read-back, and sign a rollback receipt |
-| `shopfoil_verify_receipt` | No | Offline cryptographic verification of a `shopfoil.receipt.v1` Ed25519 receipt |
+| `shopfoil_rollback_snapshot` | Yes (restore) | Restore exact pre-write snapshot state, verify via read-back, and sign a rollback receipt (`force: true` requires a Shopify Admin human session; MCP API tokens return HTTP `403 ADMIN_SESSION_REQUIRED`) |
+| `shopfoil_verify_receipt` | No | Verify a `shopfoil.receipt.v1` Ed25519 receipt (live remote mode verifies against the ShopFoil backend using the trusted server key; offline verification uses the exported JSON receipt and store public key from `GET /api/overview`) |
 | `shopfoil_list_audit_trail` | No | Inspect recent plans, pre-write snapshots, and signed receipts |
 
 ## Execution Loop and Guardrails

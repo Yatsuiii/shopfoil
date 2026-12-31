@@ -42,6 +42,9 @@ const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_BODY_BYTES = 1024 * 1024;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_OAUTH_STATES = 5000;
+const MAX_PROCESSED_WEBHOOK_IDS = 5000;
+const WEBHOOK_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_PREVIEW_INPUT_ITEMS = 250;
 const BILLING_CACHE_TTL_MS = 300_000;
 const TOKEN_REFRESH_WINDOW_MS = 5 * 60 * 1000;
 const ADMIN_SESSION_REQUIRED_ERROR =
@@ -103,6 +106,7 @@ export function isPaidActiveSubscription(sub, nowMs = Date.now()) {
     }
   }
   if (Array.isArray(sub.lineItems) && sub.lineItems.length > 0) {
+    let hasZeroRecurring = false;
     const hasPaidRecurring = sub.lineItems.some((item) => {
       const pricing = item?.plan?.pricingDetails;
       if (!pricing) {
@@ -111,12 +115,30 @@ export function isPaidActiveSubscription(sub, nowMs = Date.now()) {
       if (pricing.__typename && pricing.__typename !== "AppRecurringPricing") {
         return false;
       }
-      const amount = Number(pricing?.price?.amount);
-      return Number.isFinite(amount) && amount > 0;
-    });
-    if (!hasPaidRecurring) {
+      const rawAmount = pricing?.price?.amount;
+      if (rawAmount === null || rawAmount === undefined || String(rawAmount).trim() === "") {
+        return false;
+      }
+      const amount = Number(rawAmount);
+      if (!Number.isFinite(amount)) {
+        return false;
+      }
+      if (amount > 0) {
+        return true;
+      }
+      if (amount === 0) {
+        hasZeroRecurring = true;
+      }
       return false;
+    });
+    if (hasPaidRecurring) {
+      return true;
     }
+    if (hasZeroRecurring) {
+      const name = String(sub.name || "");
+      return sub.test === true && !/\bfree\b/i.test(name) && /\bpro\b/i.test(name);
+    }
+    return false;
   }
   return true;
 }
@@ -407,139 +429,355 @@ function makePriceUpdateItem(variant, newPriceCents) {
   };
 }
 
+const VALID_PREVIEW_OPERATIONS = new Set([
+  "price_update",
+  "catalog_patch",
+  "discount_plan",
+  "content_patch"
+]);
+
+function badRequest(message) {
+  const err = new Error(message);
+  err.statusCode = 400;
+  return err;
+}
+
 function assertObjectItems(items, fieldLabel) {
   for (let i = 0; i < items.length; i += 1) {
     if (!isPlainObject(items[i])) {
-      const err = new Error(`Field '${fieldLabel}[${i}]' must be a JSON object`);
-      err.statusCode = 400;
-      throw err;
+      throw badRequest(`Field '${fieldLabel}[${i}]' must be a JSON object`);
     }
   }
   return items;
 }
 
+function assertMaxItems(items, fieldLabel) {
+  if (items.length > MAX_PREVIEW_INPUT_ITEMS) {
+    throw badRequest(`Field '${fieldLabel}' exceeds maximum of ${MAX_PREVIEW_INPUT_ITEMS} items`);
+  }
+  return items;
+}
+
+function assertNonEmptyString(value, label) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw badRequest(`Field '${label}' must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+function assertOptionalString(value, label) {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    throw badRequest(`Field '${label}' must be a string`);
+  }
+  return value;
+}
+
+function whitelistPriceUpdateItem(item, label) {
+  const variantId = assertNonEmptyString(
+    item.variantId ?? item.variant_id ?? item.id,
+    `${label}.variantId`
+  );
+  const rawPriceCents =
+    item.priceCents !== undefined
+      ? item.priceCents
+      : item.price_cents !== undefined
+        ? item.price_cents
+        : item.newPriceCents !== undefined
+          ? item.newPriceCents
+          : item.new_price_cents;
+  if (rawPriceCents !== undefined && (typeof rawPriceCents !== "number" || !Number.isFinite(rawPriceCents))) {
+    throw badRequest(`Field '${label}.priceCents' must be a finite number`);
+  }
+  const hasCompareAt = Object.prototype.hasOwnProperty.call(item, "compareAtPriceCents");
+  const hasCompareAtSnake = Object.prototype.hasOwnProperty.call(item, "compare_at_price_cents");
+  const rawCompareAt = hasCompareAt
+    ? item.compareAtPriceCents
+    : hasCompareAtSnake
+      ? item.compare_at_price_cents
+      : undefined;
+  if (
+    rawCompareAt !== undefined &&
+    rawCompareAt !== null &&
+    (typeof rawCompareAt !== "number" || !Number.isFinite(rawCompareAt))
+  ) {
+    throw badRequest(`Field '${label}.compareAtPriceCents' must be a finite number or null`);
+  }
+  return {
+    variantId,
+    ...(rawPriceCents !== undefined ? { priceCents: rawPriceCents } : {}),
+    ...(rawCompareAt !== undefined ? { compareAtPriceCents: rawCompareAt } : {})
+  };
+}
+
+function whitelistCatalogPatchItem(item, label) {
+  const productId = assertNonEmptyString(
+    item.productId ?? item.product_id ?? item.entityId ?? item.entity_id,
+    `${label}.productId`
+  );
+  const title = assertOptionalString(item.title, `${label}.title`);
+  const status = assertOptionalString(item.status, `${label}.status`);
+
+  let tags;
+  if (item.tags !== undefined) {
+    if (!Array.isArray(item.tags) || item.tags.some((t) => typeof t !== "string")) {
+      throw badRequest(`Field '${label}.tags' must be an array of strings`);
+    }
+    tags = [...item.tags];
+  }
+
+  let metafields;
+  if (item.metafields !== undefined) {
+    if (!Array.isArray(item.metafields)) {
+      throw badRequest(`Field '${label}.metafields' must be an array of objects`);
+    }
+    metafields = item.metafields.map((mf, idx) => {
+      if (!isPlainObject(mf)) {
+        throw badRequest(`Field '${label}.metafields[${idx}]' must be a JSON object`);
+      }
+      const namespace = assertNonEmptyString(mf.namespace, `${label}.metafields[${idx}].namespace`);
+      const key = assertNonEmptyString(mf.key, `${label}.metafields[${idx}].key`);
+      const type = assertOptionalString(mf.type, `${label}.metafields[${idx}].type`);
+      const isValidVal =
+        typeof mf.value === "string" ||
+        (typeof mf.value === "number" && Number.isFinite(mf.value)) ||
+        typeof mf.value === "boolean";
+      if (!isValidVal) {
+        throw badRequest(
+          `Field '${label}.metafields[${idx}].value' must be a string, finite number, or boolean`
+        );
+      }
+      return {
+        namespace,
+        key,
+        ...(type !== undefined ? { type } : {}),
+        value: mf.value
+      };
+    });
+  }
+
+  return {
+    productId,
+    ...(title !== undefined ? { title } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(tags !== undefined ? { tags } : {}),
+    ...(metafields !== undefined ? { metafields } : {})
+  };
+}
+
+function whitelistDiscountPlanItem(item, label) {
+  const rawDiscountId = item.discountId !== undefined ? item.discountId : item.discount_id;
+  const discountId =
+    rawDiscountId !== undefined ? assertNonEmptyString(rawDiscountId, `${label}.discountId`) : undefined;
+  const code = item.code !== undefined ? assertNonEmptyString(item.code, `${label}.code`) : undefined;
+  if (!discountId && !code) {
+    throw badRequest(`Field '${label}' requires a non-empty 'discountId' or 'code'`);
+  }
+  const title = assertOptionalString(item.title, `${label}.title`);
+  if (
+    item.percentage !== undefined &&
+    (typeof item.percentage !== "number" || !Number.isFinite(item.percentage))
+  ) {
+    throw badRequest(`Field '${label}.percentage' must be a finite number`);
+  }
+  const rawStartsAt = item.startsAt !== undefined ? item.startsAt : item.starts_at;
+  const startsAt = assertOptionalString(rawStartsAt, `${label}.startsAt`);
+  const hasEndsAt = Object.prototype.hasOwnProperty.call(item, "endsAt");
+  const hasEndsAtSnake = Object.prototype.hasOwnProperty.call(item, "ends_at");
+  const rawEndsAt = hasEndsAt ? item.endsAt : hasEndsAtSnake ? item.ends_at : undefined;
+  if (rawEndsAt !== undefined && rawEndsAt !== null && typeof rawEndsAt !== "string") {
+    throw badRequest(`Field '${label}.endsAt' must be a string or null`);
+  }
+  if (item.deactivate !== undefined && typeof item.deactivate !== "boolean") {
+    throw badRequest(`Field '${label}.deactivate' must be a boolean`);
+  }
+  return {
+    ...(discountId !== undefined ? { discountId } : {}),
+    ...(code !== undefined ? { code } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(item.percentage !== undefined ? { percentage: item.percentage } : {}),
+    ...(startsAt !== undefined ? { startsAt } : {}),
+    ...(rawEndsAt !== undefined ? { endsAt: rawEndsAt } : {}),
+    ...(item.deactivate !== undefined ? { deactivate: item.deactivate } : {})
+  };
+}
+
+function whitelistPageItem(item, label) {
+  const id = assertNonEmptyString(item.id ?? item.pageId ?? item.page_id, `${label}.id`);
+  const title = assertOptionalString(item.title, `${label}.title`);
+  const rawBody =
+    item.body !== undefined
+      ? item.body
+      : item.bodyHtml !== undefined
+        ? item.bodyHtml
+        : item.body_html;
+  const body = assertOptionalString(rawBody, `${label}.body`);
+  return {
+    entityType: "page",
+    id,
+    ...(title !== undefined ? { title } : {}),
+    ...(body !== undefined ? { body } : {})
+  };
+}
+
+function whitelistRedirectItem(item, label) {
+  const rawId =
+    item.id !== undefined
+      ? item.id
+      : item.redirectId !== undefined
+        ? item.redirectId
+        : item.redirect_id;
+  const id = rawId !== undefined ? assertNonEmptyString(rawId, `${label}.id`) : undefined;
+  const pathVal = assertNonEmptyString(item.path, `${label}.path`);
+  const target = assertOptionalString(item.target, `${label}.target`);
+  if (item.delete !== undefined && typeof item.delete !== "boolean") {
+    throw badRequest(`Field '${label}.delete' must be a boolean`);
+  }
+  return {
+    entityType: "redirect",
+    ...(id !== undefined ? { id } : {}),
+    path: pathVal,
+    ...(target !== undefined ? { target } : {}),
+    ...(item.delete !== undefined ? { delete: item.delete } : {})
+  };
+}
+
+function whitelistPreviewItem(operation, item, label) {
+  if (operation === "price_update") {
+    return whitelistPriceUpdateItem(item, label);
+  }
+  if (operation === "catalog_patch") {
+    return whitelistCatalogPatchItem(item, label);
+  }
+  if (operation === "discount_plan") {
+    return whitelistDiscountPlanItem(item, label);
+  }
+  if (operation === "content_patch") {
+    if (item.entityType === "page" || item.pageId !== undefined || item.page_id !== undefined) {
+      return whitelistPageItem(item, label);
+    }
+    if (
+      item.entityType === "redirect" ||
+      item.redirectId !== undefined ||
+      item.redirect_id !== undefined ||
+      item.path !== undefined
+    ) {
+      return whitelistRedirectItem(item, label);
+    }
+    throw badRequest(`Field '${label}' must specify entityType 'page' or 'redirect'`);
+  }
+  throw badRequest(`Unsupported operation: ${operation}`);
+}
+
 function normalizePreviewInputs(operation, rawInputs) {
+  if (!VALID_PREVIEW_OPERATIONS.has(operation)) {
+    throw badRequest(`Unsupported operation: ${operation}`);
+  }
   if (Array.isArray(rawInputs)) {
     const items = assertObjectItems(rawInputs, "inputs");
     if (items.length === 0) {
-      const err = new Error("Field 'inputs' must contain at least one change item");
-      err.statusCode = 400;
-      throw err;
+      throw badRequest("Field 'inputs' must contain at least one change item");
     }
-    return items;
+    assertMaxItems(items, "inputs");
+    return items.map((item, idx) => whitelistPreviewItem(operation, item, `inputs[${idx}]`));
   }
   if (!isPlainObject(rawInputs)) {
-    const err = new Error("Field 'inputs' must be a non-empty array or JSON object");
-    err.statusCode = 400;
-    throw err;
+    throw badRequest("Field 'inputs' must be a non-empty array or JSON object");
   }
 
   if (rawInputs.updates !== undefined) {
+    if (operation !== "price_update") {
+      throw badRequest(`Field 'inputs.updates' is only valid for operation 'price_update'`);
+    }
     if (!Array.isArray(rawInputs.updates)) {
-      const err = new Error("Field 'inputs.updates' must be an array of objects");
-      err.statusCode = 400;
-      throw err;
+      throw badRequest("Field 'inputs.updates' must be an array of objects");
     }
     assertObjectItems(rawInputs.updates, "inputs.updates");
     if (rawInputs.updates.length === 0) {
-      const err = new Error("Field 'inputs.updates' must contain at least one item");
-      err.statusCode = 400;
-      throw err;
+      throw badRequest("Field 'inputs.updates' must contain at least one item");
     }
-    return rawInputs.updates.map((item) => ({
-      ...item,
-      variantId: item.variantId ?? item.variant_id ?? item.id,
-      priceCents: item.priceCents ?? item.price_cents ?? item.newPriceCents ?? item.new_price_cents
-    }));
+    assertMaxItems(rawInputs.updates, "inputs.updates");
+    return rawInputs.updates.map((item, idx) =>
+      whitelistPriceUpdateItem(item, `inputs.updates[${idx}]`)
+    );
   }
 
   if (rawInputs.patches !== undefined) {
+    if (operation !== "catalog_patch") {
+      throw badRequest(`Field 'inputs.patches' is only valid for operation 'catalog_patch'`);
+    }
     if (!Array.isArray(rawInputs.patches)) {
-      const err = new Error("Field 'inputs.patches' must be an array of objects");
-      err.statusCode = 400;
-      throw err;
+      throw badRequest("Field 'inputs.patches' must be an array of objects");
     }
     assertObjectItems(rawInputs.patches, "inputs.patches");
     if (rawInputs.patches.length === 0) {
-      const err = new Error("Field 'inputs.patches' must contain at least one item");
-      err.statusCode = 400;
-      throw err;
+      throw badRequest("Field 'inputs.patches' must contain at least one item");
     }
-    return rawInputs.patches.map((item) => ({
-      ...item,
-      productId: item.productId ?? item.product_id ?? item.entityId ?? item.entity_id
-    }));
+    assertMaxItems(rawInputs.patches, "inputs.patches");
+    return rawInputs.patches.map((item, idx) =>
+      whitelistCatalogPatchItem(item, `inputs.patches[${idx}]`)
+    );
   }
 
   if (rawInputs.discounts !== undefined) {
+    if (operation !== "discount_plan") {
+      throw badRequest(`Field 'inputs.discounts' is only valid for operation 'discount_plan'`);
+    }
     if (!Array.isArray(rawInputs.discounts)) {
-      const err = new Error("Field 'inputs.discounts' must be an array of objects");
-      err.statusCode = 400;
-      throw err;
+      throw badRequest("Field 'inputs.discounts' must be an array of objects");
     }
     assertObjectItems(rawInputs.discounts, "inputs.discounts");
     if (rawInputs.discounts.length === 0) {
-      const err = new Error("Field 'inputs.discounts' must contain at least one item");
-      err.statusCode = 400;
-      throw err;
+      throw badRequest("Field 'inputs.discounts' must contain at least one item");
     }
-    return rawInputs.discounts;
+    assertMaxItems(rawInputs.discounts, "inputs.discounts");
+    return rawInputs.discounts.map((item, idx) =>
+      whitelistDiscountPlanItem(item, `inputs.discounts[${idx}]`)
+    );
   }
-  if (operation === "discount_plan" && (rawInputs.code || rawInputs.discountId || rawInputs.discount_id)) {
-    return [
-      {
-        ...rawInputs,
-        discountId: rawInputs.discountId ?? rawInputs.discount_id
-      }
-    ];
+  if (
+    operation === "discount_plan" &&
+    (rawInputs.code !== undefined ||
+      rawInputs.discountId !== undefined ||
+      rawInputs.discount_id !== undefined)
+  ) {
+    return [whitelistDiscountPlanItem(rawInputs, "inputs")];
   }
 
   if (rawInputs.pages !== undefined || rawInputs.redirects !== undefined) {
+    if (operation !== "content_patch") {
+      throw badRequest(`Fields 'inputs.pages'/'inputs.redirects' are only valid for operation 'content_patch'`);
+    }
     if (rawInputs.pages !== undefined && !Array.isArray(rawInputs.pages)) {
-      const err = new Error("Field 'inputs.pages' must be an array of objects");
-      err.statusCode = 400;
-      throw err;
+      throw badRequest("Field 'inputs.pages' must be an array of objects");
     }
     if (rawInputs.redirects !== undefined && !Array.isArray(rawInputs.redirects)) {
-      const err = new Error("Field 'inputs.redirects' must be an array of objects");
-      err.statusCode = 400;
-      throw err;
+      throw badRequest("Field 'inputs.redirects' must be an array of objects");
     }
     const pages = rawInputs.pages ? assertObjectItems(rawInputs.pages, "inputs.pages") : [];
     const redirects = rawInputs.redirects
       ? assertObjectItems(rawInputs.redirects, "inputs.redirects")
       : [];
+    const totalItems = pages.length + redirects.length;
+    if (totalItems === 0) {
+      throw badRequest("Field 'inputs' must contain at least one page or redirect item");
+    }
+    if (totalItems > MAX_PREVIEW_INPUT_ITEMS) {
+      throw badRequest(`Field 'inputs' exceeds maximum of ${MAX_PREVIEW_INPUT_ITEMS} items`);
+    }
     const items = [];
-    for (const p of pages) {
-      items.push({
-        entityType: "page",
-        id: p.id ?? p.pageId ?? p.page_id,
-        ...(p.title !== undefined ? { title: p.title } : {}),
-        ...(p.body !== undefined || p.bodyHtml !== undefined || p.body_html !== undefined
-          ? { body: p.body ?? p.bodyHtml ?? p.body_html }
-          : {})
-      });
+    for (let i = 0; i < pages.length; i += 1) {
+      items.push(whitelistPageItem(pages[i], `inputs.pages[${i}]`));
     }
-    for (const r of redirects) {
-      items.push({
-        entityType: "redirect",
-        ...(r.id ?? r.redirectId ? { id: r.id ?? r.redirectId } : {}),
-        path: r.path,
-        target: r.target,
-        ...(r.delete !== undefined ? { delete: r.delete } : {})
-      });
-    }
-    if (items.length === 0) {
-      const err = new Error("Field 'inputs' must contain at least one page or redirect item");
-      err.statusCode = 400;
-      throw err;
+    for (let i = 0; i < redirects.length; i += 1) {
+      items.push(whitelistRedirectItem(redirects[i], `inputs.redirects[${i}]`));
     }
     return items;
   }
 
-  const err = new Error("Field 'inputs' must contain at least one change item");
-  err.statusCode = 400;
-  throw err;
+  throw badRequest("Field 'inputs' must contain at least one change item");
 }
 
 export async function seedDemoWorkbench({ engine, mockShopify, shopDomain = "demo-store.myshopify.com" }) {
@@ -728,37 +966,49 @@ export function createAppServer(options = {}) {
 
   let signingKeys = options.signingKeys || null;
   let engine = options.engine || null;
+  const resolvedAdapterFactory =
+    typeof options.adapterFactory === "function"
+      ? options.adapterFactory
+      : (shopDomain) => {
+          if (mockShopify) {
+            const client = createGraphQLClient({
+              shopDomain,
+              accessToken: "demo-offline-token",
+              fetchImpl: mockShopify.fetchImpl
+            });
+            return createShopifyOperationsAdapter(client);
+          }
+          const shopRecord = store.getShop(shopDomain);
+          if (!shopRecord || !shopRecord.accessToken) {
+            const err = new Error(`Shop ${shopDomain} is not installed or missing access token`);
+            err.statusCode = 403;
+            throw err;
+          }
+          const client = createGraphQLClient({
+            shopDomain,
+            accessToken: shopRecord.accessToken,
+            fetchImpl: graphqlFetchImpl || undefined
+          });
+          return createShopifyOperationsAdapter(client);
+        };
   if (!engine) {
     signingKeys = signingKeys || generateSigningKeyPair();
-    const adapterFactory = (shopDomain) => {
-      if (mockShopify) {
-        const client = createGraphQLClient({
-          shopDomain,
-          accessToken: "demo-offline-token",
-          fetchImpl: mockShopify.fetchImpl
-        });
-        return createShopifyOperationsAdapter(client);
-      }
-      const shopRecord = store.getShop(shopDomain);
-      if (!shopRecord || !shopRecord.accessToken) {
-        const err = new Error(`Shop ${shopDomain} is not installed or missing access token`);
-        err.statusCode = 403;
-        throw err;
-      }
-      const client = createGraphQLClient({
-        shopDomain,
-        accessToken: shopRecord.accessToken,
-        fetchImpl: graphqlFetchImpl || undefined
-      });
-      return createShopifyOperationsAdapter(client);
-    };
-    engine = createShopFoilEngine({ store, adapterFactory, signingKeys });
+    engine = createShopFoilEngine({ store, adapterFactory: resolvedAdapterFactory, signingKeys });
   }
 
   const oauthStates = new Map();
+  const processedWebhookIds = new Map();
   const pendingTokenExchanges = new Map();
   const pendingTokenRefreshes = new Map();
   let currentFaultMode = null;
+
+  function pruneProcessedWebhookIds(nowMs = Date.now()) {
+    for (const [id, expiresAt] of processedWebhookIds.entries()) {
+      if (expiresAt <= nowMs) {
+        processedWebhookIds.delete(id);
+      }
+    }
+  }
 
   function isHttpsRequest(req) {
     const forwardedProto = String(req?.headers?.["x-forwarded-proto"] || "")
@@ -1149,6 +1399,7 @@ export function createAppServer(options = {}) {
       }
       if (
         result.status === "STALE_PLAN_CONFLICT" ||
+        result.status === "COMMIT_IN_PROGRESS" ||
         result.alreadyCommitted ||
         result.status === "PENDING_APPROVAL"
       ) {
@@ -1407,13 +1658,23 @@ export function createAppServer(options = {}) {
       return;
     }
 
+    const readHeader = (name) => {
+      const raw = req.headers[name];
+      const val = Array.isArray(raw) ? String(raw[0] || "") : typeof raw === "string" ? raw : "";
+      return val.split(",")[0].trim();
+    };
+
+    const headerTopic = readHeader("x-shopify-topic");
+    if (headerTopic && headerTopic.toLowerCase() !== topic.toLowerCase()) {
+      sendJson(res, 400, {
+        ok: false,
+        error: "Webhook X-Shopify-Topic header does not match endpoint"
+      });
+      return;
+    }
+
     const payload = parseJsonBuffer(rawBody);
-    const rawHeaderShop = Array.isArray(req.headers["x-shopify-shop-domain"])
-      ? String(req.headers["x-shopify-shop-domain"][0] || "")
-      : typeof req.headers["x-shopify-shop-domain"] === "string"
-        ? req.headers["x-shopify-shop-domain"]
-        : "";
-    const firstHeaderShop = rawHeaderShop.split(",")[0].trim().toLowerCase();
+    const firstHeaderShop = readHeader("x-shopify-shop-domain").toLowerCase();
     const candidateDomains = [
       typeof payload?.shop_domain === "string" ? payload.shop_domain.trim().toLowerCase() : "",
       typeof payload?.myshopify_domain === "string"
@@ -1422,6 +1683,79 @@ export function createAppServer(options = {}) {
       firstHeaderShop
     ];
     const shopDomain = candidateDomains.find((d) => isValidShopDomain(d)) || null;
+
+    const triggeredAt = readHeader("x-shopify-triggered-at");
+    if ((topic === "app/uninstalled" || topic === "shop/redact") && shopDomain && triggeredAt) {
+      const triggeredMs = Date.parse(triggeredAt);
+      if (Number.isFinite(triggeredMs)) {
+        const existingShop =
+          typeof store.getShop === "function"
+            ? await Promise.resolve(store.getShop(shopDomain))
+            : null;
+        const installedMs = existingShop?.installedAt
+          ? Date.parse(existingShop.installedAt)
+          : NaN;
+        if (
+          Number.isFinite(installedMs) &&
+          existingShop?.accessToken !== null &&
+          existingShop?.accessToken !== undefined &&
+          triggeredMs < installedMs
+        ) {
+          sendJson(res, 200, {
+            ok: true,
+            topic,
+            shopDomain,
+            acknowledged: true,
+            staleIgnored: true,
+            pcdStored: false
+          });
+          return;
+        }
+      }
+    }
+
+    const webhookId = readHeader("x-shopify-webhook-id");
+    if (webhookId) {
+      if (typeof store.claimWebhookDelivery === "function") {
+        const claim = await Promise.resolve(
+          store.claimWebhookDelivery(webhookId, topic, shopDomain)
+        );
+        if (claim && claim.claimed === false) {
+          sendJson(res, 200, {
+            ok: true,
+            topic,
+            shopDomain,
+            acknowledged: true,
+            duplicate: true,
+            pcdStored: false
+          });
+          return;
+        }
+      } else {
+        const nowMs = Date.now();
+        pruneProcessedWebhookIds(nowMs);
+        const existingExpiry = processedWebhookIds.get(webhookId);
+        if (existingExpiry !== undefined && existingExpiry > nowMs) {
+          sendJson(res, 200, {
+            ok: true,
+            topic,
+            shopDomain,
+            acknowledged: true,
+            duplicate: true,
+            pcdStored: false
+          });
+          return;
+        }
+        while (processedWebhookIds.size >= MAX_PROCESSED_WEBHOOK_IDS) {
+          const oldestKey = processedWebhookIds.keys().next().value;
+          if (oldestKey === undefined) {
+            break;
+          }
+          processedWebhookIds.delete(oldestKey);
+        }
+        processedWebhookIds.set(webhookId, nowMs + WEBHOOK_DEDUPE_TTL_MS);
+      }
+    }
 
     if (topic === "app/uninstalled" && shopDomain) {
       if (typeof store.clearShopAccessToken === "function") {
@@ -1773,6 +2107,8 @@ export function createAppServer(options = {}) {
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Content-Security-Policy": cspHeader,
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "strict-origin-when-cross-origin",
           "Cache-Control": "no-store"
         });
         res.end(html);
@@ -1784,6 +2120,8 @@ export function createAppServer(options = {}) {
         res.writeHead(200, {
           "Content-Type": "text/css; charset=utf-8",
           "Content-Security-Policy": cspHeader,
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "strict-origin-when-cross-origin",
           "Cache-Control": "no-cache"
         });
         res.end(css);
@@ -1795,6 +2133,8 @@ export function createAppServer(options = {}) {
         res.writeHead(200, {
           "Content-Type": "application/javascript; charset=utf-8",
           "Content-Security-Policy": cspHeader,
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "strict-origin-when-cross-origin",
           "Cache-Control": "no-cache"
         });
         res.end(js);
@@ -1871,6 +2211,71 @@ export function createAppServer(options = {}) {
           return;
         }
 
+        if (method === "GET" && pathname === "/api/catalog/sample") {
+          if (demoMode && mockShopify) {
+            const state = mockShopify.getStoreState();
+            const rawProducts = toArray(state?.products).slice(0, 10);
+            const productIds = new Set(rawProducts.map((p) => p?.id).filter(Boolean));
+            const products = rawProducts.map((p) => ({
+              id: p.id,
+              title: p.title,
+              handle: p.handle ?? null,
+              status: p.status ?? null,
+              tags: normalizeTags(p.tags),
+              collectionHandles: normalizeCollectionHandles(p)
+            }));
+            const variants = extractCatalogVariants(state).filter(
+              (v) => !v.productId || productIds.has(v.productId)
+            );
+            sendJson(res, 200, {
+              ok: true,
+              shopDomain,
+              mode: "demo",
+              products,
+              variants
+            });
+            return;
+          }
+
+          const shopRecord = await ensureFreshShopAccessToken(shopDomain, sessionToken);
+          let adapter = null;
+          if (typeof options.adapterFactory === "function") {
+            adapter = await Promise.resolve(options.adapterFactory(shopDomain));
+          } else {
+            if (!shopRecord || !shopRecord.accessToken) {
+              sendJson(res, 403, {
+                ok: false,
+                error: `Shop ${shopDomain} is not installed or missing access token`
+              });
+              return;
+            }
+            const client = createGraphQLClient({
+              shopDomain,
+              accessToken: shopRecord.accessToken,
+              fetchImpl: graphqlFetchImpl || (mockShopify ? mockShopify.fetchImpl : undefined)
+            });
+            adapter = createShopifyOperationsAdapter(client);
+          }
+
+          if (!adapter || typeof adapter.listSampleCatalog !== "function") {
+            sendJson(res, 501, {
+              ok: false,
+              error: "Catalog sampling is not supported by the configured Shopify adapter"
+            });
+            return;
+          }
+
+          const sample = await adapter.listSampleCatalog(10);
+          sendJson(res, 200, {
+            ok: true,
+            shopDomain,
+            mode: "live",
+            products: Array.isArray(sample?.products) ? sample.products : [],
+            variants: Array.isArray(sample?.variants) ? sample.variants : []
+          });
+          return;
+        }
+
         if (method === "GET" && pathname === "/api/billing") {
           if (auth.authType === "api_token") {
             sendJson(res, 403, { ok: false, error: ADMIN_SESSION_REQUIRED_ERROR });
@@ -1934,7 +2339,8 @@ export function createAppServer(options = {}) {
             shopDomain,
             actor,
             operation,
-            inputs: normalizedInputs
+            inputs: normalizedInputs,
+            skipPersistIfEmpty: true
           });
           if (!Array.isArray(result?.diff?.changes) || result.diff.changes.length === 0) {
             sendJson(res, 400, {
@@ -2055,6 +2461,15 @@ export function createAppServer(options = {}) {
           const snapshotId = decodeRouteParam(snapshotRollbackMatch[1], "snapshotId");
           const raw = await readRawBody(req);
           const body = parseJsonBuffer(raw);
+          if (auth.authType === "api_token" && Boolean(body.force)) {
+            sendJson(res, 403, {
+              ok: false,
+              code: "ADMIN_SESSION_REQUIRED",
+              error:
+                "API tokens cannot force-overwrite post-commit catalog edits; inspect conflicts and force rollback in Shopify Admin"
+            });
+            return;
+          }
           if (!demoMode) {
             await ensureFreshShopAccessToken(shopDomain, sessionToken);
           }
@@ -2084,6 +2499,7 @@ export function createAppServer(options = {}) {
           if (
             result &&
             (result.status === "ROLLBACK_CONFLICT" ||
+              result.status === "COMMIT_IN_PROGRESS" ||
               result.alreadyRolledBack ||
               result.rolledBack === false)
           ) {
@@ -2285,11 +2701,14 @@ export function createAppServer(options = {}) {
     } catch (err) {
       const statusCode = resolveErrorStatus(err);
       const extraHeaders = err?.retrySession ? SESSION_RETRY_HEADERS : {};
+      if (statusCode === 500) {
+        console.error("[shopfoil-server-500]", err);
+      }
       const payload = {
         ok: false,
-        error: err?.message || "Internal server error"
+        error: statusCode === 500 ? "Internal server error" : err?.message || "Internal server error"
       };
-      if (typeof err?.code === "string" && err.code.length > 0) {
+      if (statusCode !== 500 && typeof err?.code === "string" && err.code.length > 0) {
         payload.code = err.code;
       }
       sendJson(res, statusCode, payload, extraHeaders);

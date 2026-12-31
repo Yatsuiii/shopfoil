@@ -4,16 +4,40 @@ import { normalizePolicy } from "../../packages/core/policy.mjs";
 import { decryptSecretValue, encryptSecretValue } from "../shopify-admin/auth.mjs";
 
 const SIGNING_KEYS_META_KEY = "signing_keys";
-const OAUTH_STATE_PREFIX = "oauth_state:";
 const DEFAULT_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
-const EXECUTION_LOCK_TTL_MS = 120 * 1000;
+const DEFAULT_WEBHOOK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_OAUTH_STATES_PER_SHOP = 10;
+const MAX_OAUTH_STATES_GLOBAL = 5000;
+const EXECUTION_LOCK_TTL_MS = 300 * 1000;
 const CREATE_EXECUTION_LOCKS_SQL =
   "CREATE TABLE IF NOT EXISTS execution_locks (" +
   "lock_key TEXT PRIMARY KEY, " +
   "owner_id TEXT NOT NULL, " +
   "expires_at INTEGER NOT NULL" +
   ")";
+const CREATE_OAUTH_STATES_SQL =
+  "CREATE TABLE IF NOT EXISTS oauth_states (" +
+  "state TEXT PRIMARY KEY, " +
+  "shop_domain TEXT NOT NULL, " +
+  "data_json TEXT NOT NULL, " +
+  "expires_at INTEGER NOT NULL" +
+  ")";
+const CREATE_OAUTH_STATES_EXPIRES_IDX_SQL =
+  "CREATE INDEX IF NOT EXISTS idx_oauth_states_expires ON oauth_states (expires_at)";
+const CREATE_OAUTH_STATES_SHOP_IDX_SQL =
+  "CREATE INDEX IF NOT EXISTS idx_oauth_states_shop ON oauth_states (shop_domain)";
+const CREATE_PROCESSED_WEBHOOKS_SQL =
+  "CREATE TABLE IF NOT EXISTS processed_webhooks (" +
+  "webhook_id TEXT PRIMARY KEY, " +
+  "topic TEXT NOT NULL, " +
+  "shop_domain TEXT, " +
+  "received_at INTEGER NOT NULL, " +
+  "expires_at INTEGER NOT NULL" +
+  ")";
+const CREATE_PROCESSED_WEBHOOKS_EXPIRES_IDX_SQL =
+  "CREATE INDEX IF NOT EXISTS idx_processed_webhooks_expires ON processed_webhooks (expires_at)";
 const TERMINAL_PLAN_STATUSES = new Set([
+  "COMMITTING",
   "COMMITTED",
   "COMMITTED_WITH_DRIFT",
   "DENIED",
@@ -22,6 +46,8 @@ const TERMINAL_PLAN_STATUSES = new Set([
   "STALE_PLAN_CONFLICT",
 ]);
 const initializedExecutionLockDbs = new WeakSet();
+const initializedOAuthStatesDbs = new WeakSet();
+const initializedProcessedWebhooksDbs = new WeakSet();
 
 function encryptSecretField(value, encryptionKey, aad) {
   if (!encryptionKey || typeof value !== "string" || value.length === 0) {
@@ -216,6 +242,8 @@ function prepareDeleteShopStatements(db, domain) {
     db.prepare("DELETE FROM execution_locks WHERE lock_key LIKE ?").bind(`plan_commit:${domain}:%`),
     db.prepare("DELETE FROM execution_locks WHERE lock_key LIKE ?").bind(`snapshot_rollback:${domain}:%`),
     db.prepare("DELETE FROM execution_locks WHERE lock_key = ?").bind(`token_refresh:${domain}`),
+    db.prepare("DELETE FROM oauth_states WHERE shop_domain = ?").bind(domain),
+    db.prepare("DELETE FROM processed_webhooks WHERE shop_domain = ?").bind(domain),
     db.prepare("DELETE FROM kv_meta WHERE key = ?").bind(`demo_seeded:${domain}`),
     db.prepare("DELETE FROM kv_meta WHERE key = ?").bind(`demo_catalog:${domain}`),
     db.prepare("DELETE FROM kv_meta WHERE key = ?").bind(`demo_fault_mode:${domain}`),
@@ -252,6 +280,29 @@ export function createD1Store(d1Binding, options = {}) {
     }
     await d1Binding.prepare(CREATE_EXECUTION_LOCKS_SQL).run();
     initializedExecutionLockDbs.add(d1Binding);
+  }
+
+  async function ensureOAuthStatesTable() {
+    if (initializedOAuthStatesDbs.has(d1Binding)) {
+      return;
+    }
+    await runBatch(d1Binding, [
+      d1Binding.prepare(CREATE_OAUTH_STATES_SQL),
+      d1Binding.prepare(CREATE_OAUTH_STATES_EXPIRES_IDX_SQL),
+      d1Binding.prepare(CREATE_OAUTH_STATES_SHOP_IDX_SQL),
+    ]);
+    initializedOAuthStatesDbs.add(d1Binding);
+  }
+
+  async function ensureProcessedWebhooksTable() {
+    if (initializedProcessedWebhooksDbs.has(d1Binding)) {
+      return;
+    }
+    await runBatch(d1Binding, [
+      d1Binding.prepare(CREATE_PROCESSED_WEBHOOKS_SQL),
+      d1Binding.prepare(CREATE_PROCESSED_WEBHOOKS_EXPIRES_IDX_SQL),
+    ]);
+    initializedProcessedWebhooksDbs.add(d1Binding);
   }
 
   async function acquireLock(lockKey, ttlMs = EXECUTION_LOCK_TTL_MS) {
@@ -701,6 +752,8 @@ export function createD1Store(d1Binding, options = {}) {
   async function deleteShopData(shopDomain) {
     const domain = normalizeDomain(shopDomain);
     await ensureExecutionLocksTable();
+    await ensureOAuthStatesTable();
+    await ensureProcessedWebhooksTable();
     await runBatch(d1Binding, prepareDeleteShopStatements(d1Binding, domain));
     return { deleted: true, shopDomain: domain };
   }
@@ -794,25 +847,60 @@ export function createD1Store(d1Binding, options = {}) {
     if (typeof state !== "string" || !state.trim()) {
       throw new TypeError("putOAuthState requires a non-empty state string");
     }
-    try {
-      await d1Binding
-        .prepare(
-          "DELETE FROM kv_meta WHERE key LIKE ? AND CAST(json_extract(value_json, '$.expiresAt') AS INTEGER) <= ?",
-        )
-        .bind(`${OAUTH_STATE_PREFIX}%`, Date.now())
-        .run();
-    } catch {
-      // Best-effort pruning; never block OAuth state creation
-    }
-    const createdAt = typeof meta?.createdAt === "number" ? meta.createdAt : Date.now();
+    const normalizedState = state.trim();
+    const nowMs = Date.now();
+    const createdAt = typeof meta?.createdAt === "number" ? meta.createdAt : nowMs;
     const expiresAt = createdAt + Math.max(1000, Number(ttlMs) || DEFAULT_OAUTH_STATE_TTL_MS);
+    const shopDomain =
+      String(meta?.shop || meta?.shopDomain || "unknown").trim().toLowerCase() || "unknown";
+
+    await ensureOAuthStatesTable();
+    await d1Binding.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").bind(nowMs).run();
+
+    const shopRowsRes = await d1Binding
+      .prepare(
+        "SELECT state FROM oauth_states WHERE shop_domain = ? AND expires_at > ? ORDER BY expires_at ASC",
+      )
+      .bind(shopDomain, nowMs)
+      .all();
+    const activeShopRows = extractRows(shopRowsRes).filter(
+      (row) => row && typeof row.state === "string" && row.state !== normalizedState,
+    );
+    if (activeShopRows.length >= MAX_OAUTH_STATES_PER_SHOP) {
+      const evictCount = activeShopRows.length - MAX_OAUTH_STATES_PER_SHOP + 1;
+      const evictStatements = activeShopRows
+        .slice(0, evictCount)
+        .map((row) => d1Binding.prepare("DELETE FROM oauth_states WHERE state = ?").bind(row.state));
+      if (evictStatements.length > 0) {
+        await runBatch(d1Binding, evictStatements);
+      }
+    }
+
+    const globalCountRow = await d1Binding
+      .prepare("SELECT COUNT(*) AS cnt FROM oauth_states WHERE expires_at > ?")
+      .bind(nowMs)
+      .first();
+    const activeGlobalCount = Number(globalCountRow?.cnt ?? 0);
+    if (activeGlobalCount >= MAX_OAUTH_STATES_GLOBAL) {
+      const err = new Error("Too many pending OAuth states");
+      err.statusCode = 429;
+      throw err;
+    }
+
     const record = {
       ...clone(meta),
-      state: state.trim(),
+      state: normalizedState,
+      shopDomain,
       createdAt,
       expiresAt,
     };
-    await setMeta(`${OAUTH_STATE_PREFIX}${state.trim()}`, record);
+    await d1Binding
+      .prepare(
+        "INSERT INTO oauth_states (state, shop_domain, data_json, expires_at) VALUES (?, ?, ?, ?) " +
+          "ON CONFLICT(state) DO UPDATE SET shop_domain = excluded.shop_domain, data_json = excluded.data_json, expires_at = excluded.expires_at",
+      )
+      .bind(normalizedState, shopDomain, JSON.stringify(record), expiresAt)
+      .run();
     return record;
   }
 
@@ -820,20 +908,28 @@ export function createD1Store(d1Binding, options = {}) {
     if (typeof state !== "string" || !state.trim()) {
       return null;
     }
-    const key = `${OAUTH_STATE_PREFIX}${state.trim()}`;
+    const normalizedState = state.trim();
+    await ensureOAuthStatesTable();
     let stored = null;
     try {
       const row = await d1Binding
-        .prepare("DELETE FROM kv_meta WHERE key = ? RETURNING value_json")
-        .bind(key)
+        .prepare("DELETE FROM oauth_states WHERE state = ? RETURNING data_json")
+        .bind(normalizedState)
         .first();
-      stored = parseJsonRow(row, "value_json");
+      stored = parseJsonRow(row, "data_json");
     } catch (err) {
       const msg = String(err?.message || "").toLowerCase();
       if (msg.includes("returning") || msg.includes("syntax")) {
-        stored = await getMeta(key);
+        const row = await d1Binding
+          .prepare("SELECT data_json FROM oauth_states WHERE state = ?")
+          .bind(normalizedState)
+          .first();
+        stored = parseJsonRow(row, "data_json");
         if (stored) {
-          await deleteMeta(key);
+          await d1Binding
+            .prepare("DELETE FROM oauth_states WHERE state = ?")
+            .bind(normalizedState)
+            .run();
         }
       } else {
         throw err;
@@ -842,10 +938,54 @@ export function createD1Store(d1Binding, options = {}) {
     if (!stored) {
       return null;
     }
-    if (typeof stored.expiresAt !== "number" || Date.now() > stored.expiresAt) {
+    if (typeof stored.expiresAt !== "number" || stored.expiresAt <= Date.now()) {
       return null;
     }
     return clone(stored);
+  }
+
+  async function claimWebhookDelivery(
+    webhookId,
+    topic,
+    shopDomain = null,
+    ttlMs = DEFAULT_WEBHOOK_TTL_MS,
+  ) {
+    if (typeof webhookId !== "string" || !webhookId.trim()) {
+      throw new TypeError("claimWebhookDelivery requires a non-empty webhookId string");
+    }
+    const normalizedWebhookId = webhookId.trim();
+    const normalizedTopic = typeof topic === "string" && topic.trim() ? topic.trim() : "unknown";
+    const normalizedShop =
+      typeof shopDomain === "string" && shopDomain.trim()
+        ? shopDomain.trim().toLowerCase()
+        : null;
+    const nowMs = Date.now();
+    const effectiveTtl = Math.max(1000, Number(ttlMs) || DEFAULT_WEBHOOK_TTL_MS);
+    const expiresAt = nowMs + effectiveTtl;
+
+    await ensureProcessedWebhooksTable();
+    try {
+      await d1Binding
+        .prepare("DELETE FROM processed_webhooks WHERE expires_at <= ?")
+        .bind(nowMs)
+        .run();
+    } catch {
+      // Best-effort pruning; never block webhook idempotency claim
+    }
+
+    const res = await d1Binding
+      .prepare(
+        "INSERT OR IGNORE INTO processed_webhooks (webhook_id, topic, shop_domain, received_at, expires_at) " +
+          "VALUES (?, ?, ?, ?, ?)",
+      )
+      .bind(normalizedWebhookId, normalizedTopic, normalizedShop, nowMs, expiresAt)
+      .run();
+
+    const changed = Number(res?.meta?.changes ?? 0);
+    return {
+      claimed: changed === 1,
+      duplicate: changed !== 1,
+    };
   }
 
   /**
@@ -854,10 +994,34 @@ export function createD1Store(d1Binding, options = {}) {
    * Call flush() before returning the Response to persist all dirty writes.
    *
    * @param {string | null} shopDomain
-   * @param {{ skipSecretDecrypt?: boolean }} [opts]
+   * @param {{
+   *   skipSecretDecrypt?: boolean,
+   *   scope?: string,
+   *   targetPlanId?: string | null,
+   *   targetSnapshotId?: string | null,
+   *   targetReceiptId?: string | null,
+   *   listLimit?: number,
+   * }} [opts]
    */
   async function hydrateShopCache(shopDomain, opts = {}) {
     const skipSecretDecrypt = Boolean(opts?.skipSecretDecrypt);
+    const scope = typeof opts?.scope === "string" && opts.scope.trim() ? opts.scope.trim() : "full";
+    const targetPlanId =
+      typeof opts?.targetPlanId === "string" && opts.targetPlanId.trim()
+        ? opts.targetPlanId.trim()
+        : null;
+    const targetSnapshotId =
+      typeof opts?.targetSnapshotId === "string" && opts.targetSnapshotId.trim()
+        ? opts.targetSnapshotId.trim()
+        : null;
+    const targetReceiptId =
+      typeof opts?.targetReceiptId === "string" && opts.targetReceiptId.trim()
+        ? opts.targetReceiptId.trim()
+        : null;
+    const rawLimit = Number(opts?.listLimit);
+    const listLimit =
+      Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 1000) : 200;
+
     const state = {
       shops: {},
       policies: {},
@@ -871,15 +1035,85 @@ export function createD1Store(d1Binding, options = {}) {
       typeof shopDomain === "string" && shopDomain.trim() ? normalizeDomain(shopDomain) : null;
 
     if (normalizedShop) {
-      const queries = [
-        d1Binding.prepare("SELECT data_json FROM shops WHERE shop_domain = ?").bind(normalizedShop),
-        d1Binding.prepare("SELECT data_json FROM policies WHERE shop_domain = ?").bind(normalizedShop),
-        d1Binding.prepare("SELECT data_json FROM plans WHERE shop_domain = ?").bind(normalizedShop),
-        d1Binding.prepare("SELECT data_json FROM snapshots WHERE shop_domain = ?").bind(normalizedShop),
-        d1Binding.prepare("SELECT data_json FROM receipts WHERE shop_domain = ?").bind(normalizedShop),
-        d1Binding.prepare("SELECT data_json FROM api_tokens WHERE shop_domain = ?").bind(normalizedShop),
+      const querySpecs = [
+        {
+          kind: "shops",
+          stmt: d1Binding.prepare("SELECT data_json FROM shops WHERE shop_domain = ?").bind(normalizedShop),
+        },
+        {
+          kind: "policies",
+          stmt: d1Binding.prepare("SELECT data_json FROM policies WHERE shop_domain = ?").bind(normalizedShop),
+        },
+        {
+          kind: "api_tokens",
+          stmt: d1Binding.prepare("SELECT data_json FROM api_tokens WHERE shop_domain = ?").bind(normalizedShop),
+        },
       ];
 
+      if (scope === "plan_preview") {
+        querySpecs.push({
+          kind: "snapshots",
+          stmt: d1Binding
+            .prepare("SELECT data_json FROM snapshots WHERE shop_domain = ? ORDER BY created_at DESC LIMIT ?")
+            .bind(normalizedShop, listLimit),
+        });
+      } else if (scope === "single_plan") {
+        if (targetPlanId) {
+          querySpecs.push({
+            kind: "plans",
+            stmt: d1Binding
+              .prepare("SELECT data_json FROM plans WHERE plan_id = ? AND shop_domain = ?")
+              .bind(targetPlanId, normalizedShop),
+          });
+        }
+        querySpecs.push({
+          kind: "snapshots",
+          stmt: d1Binding
+            .prepare("SELECT data_json FROM snapshots WHERE shop_domain = ? ORDER BY created_at DESC LIMIT ?")
+            .bind(normalizedShop, listLimit),
+        });
+      } else if (scope === "single_snapshot") {
+        if (targetSnapshotId) {
+          querySpecs.push({
+            kind: "snapshots",
+            stmt: d1Binding
+              .prepare("SELECT data_json FROM snapshots WHERE snapshot_id = ? AND shop_domain = ?")
+              .bind(targetSnapshotId, normalizedShop),
+          });
+        }
+      } else if (scope === "single_receipt") {
+        if (targetReceiptId) {
+          querySpecs.push({
+            kind: "receipts",
+            stmt: d1Binding
+              .prepare("SELECT data_json FROM receipts WHERE receipt_id = ? AND shop_domain = ?")
+              .bind(targetReceiptId, normalizedShop),
+          });
+        }
+      } else if (scope !== "webhook_redact" && scope !== "minimal") {
+        querySpecs.push(
+          {
+            kind: "plans",
+            stmt: d1Binding
+              .prepare("SELECT data_json FROM plans WHERE shop_domain = ? ORDER BY created_at DESC LIMIT ?")
+              .bind(normalizedShop, listLimit),
+          },
+          {
+            kind: "snapshots",
+            stmt: d1Binding
+              .prepare("SELECT data_json FROM snapshots WHERE shop_domain = ? ORDER BY created_at DESC LIMIT ?")
+              .bind(normalizedShop, listLimit),
+          },
+          {
+            kind: "receipts",
+            stmt: d1Binding
+              .prepare("SELECT data_json FROM receipts WHERE shop_domain = ? ORDER BY created_at DESC LIMIT ?")
+              .bind(normalizedShop, listLimit),
+          },
+        );
+      }
+
+      const queries = querySpecs.map((spec) => spec.stmt);
       let batchResults;
       if (typeof d1Binding.batch === "function") {
         batchResults = await d1Binding.batch(queries);
@@ -887,47 +1121,67 @@ export function createD1Store(d1Binding, options = {}) {
         batchResults = await Promise.all(queries.map((q) => q.all()));
       }
 
-      const shopRows = extractRows(batchResults[0]);
-      if (shopRows[0]) {
-        const parsed = parseJsonRow(shopRows[0]);
-        if (parsed) {
-          state.shops[normalizedShop] = skipSecretDecrypt
-            ? clone(parsed)
-            : decryptShopRecord(normalizedShop, parsed, encryptionKey);
+      for (let i = 0; i < querySpecs.length; i += 1) {
+        const spec = querySpecs[i];
+        const rows = extractRows(batchResults[i]);
+        if (spec.kind === "shops") {
+          if (rows[0]) {
+            const parsed = parseJsonRow(rows[0]);
+            if (parsed) {
+              state.shops[normalizedShop] = skipSecretDecrypt
+                ? clone(parsed)
+                : decryptShopRecord(normalizedShop, parsed, encryptionKey);
+            }
+          }
+        } else if (spec.kind === "policies") {
+          if (rows[0]) {
+            const parsed = parseJsonRow(rows[0]);
+            if (parsed) {
+              state.policies[normalizedShop] = parsed;
+            }
+          }
+        } else if (spec.kind === "api_tokens") {
+          for (const row of rows) {
+            const parsed = parseJsonRow(row);
+            if (parsed && parsed.tokenId) {
+              state.apiTokens[parsed.tokenId] = parsed;
+            }
+          }
+        } else if (spec.kind === "plans") {
+          for (const row of rows) {
+            const parsed = parseJsonRow(row);
+            if (parsed && parsed.planId) {
+              state.plans[parsed.planId] = parsed;
+            }
+          }
+        } else if (spec.kind === "snapshots") {
+          for (const row of rows) {
+            const parsed = parseJsonRow(row);
+            if (parsed && parsed.snapshotId) {
+              state.snapshots[parsed.snapshotId] = parsed;
+            }
+          }
+        } else if (spec.kind === "receipts") {
+          for (const row of rows) {
+            const parsed = parseJsonRow(row);
+            if (parsed && parsed.receiptId) {
+              state.receipts[parsed.receiptId] = parsed;
+            }
+          }
         }
       }
 
-      const policyRows = extractRows(batchResults[1]);
-      if (policyRows[0]) {
-        const parsed = parseJsonRow(policyRows[0]);
-        if (parsed) state.policies[normalizedShop] = parsed;
-      }
-
-      for (const row of extractRows(batchResults[2])) {
-        const parsed = parseJsonRow(row);
-        if (parsed && parsed.planId) {
-          state.plans[parsed.planId] = parsed;
-        }
-      }
-
-      for (const row of extractRows(batchResults[3])) {
-        const parsed = parseJsonRow(row);
-        if (parsed && parsed.snapshotId) {
-          state.snapshots[parsed.snapshotId] = parsed;
-        }
-      }
-
-      for (const row of extractRows(batchResults[4])) {
-        const parsed = parseJsonRow(row);
-        if (parsed && parsed.receiptId) {
-          state.receipts[parsed.receiptId] = parsed;
-        }
-      }
-
-      for (const row of extractRows(batchResults[5])) {
-        const parsed = parseJsonRow(row);
-        if (parsed && parsed.tokenId) {
-          state.apiTokens[parsed.tokenId] = parsed;
+      if (scope === "single_snapshot" && targetSnapshotId) {
+        const loadedSnapshot = state.snapshots[targetSnapshotId];
+        if (loadedSnapshot && typeof loadedSnapshot.planId === "string" && loadedSnapshot.planId.trim()) {
+          const planRow = await d1Binding
+            .prepare("SELECT data_json FROM plans WHERE plan_id = ? AND shop_domain = ?")
+            .bind(loadedSnapshot.planId.trim(), normalizedShop)
+            .first();
+          const parsedPlan = parseJsonRow(planRow);
+          if (parsedPlan && parsedPlan.planId) {
+            state.plans[parsedPlan.planId] = parsedPlan;
+          }
         }
       }
     }
@@ -1320,11 +1574,12 @@ export function createD1Store(d1Binding, options = {}) {
         return { deleted: true, shopDomain: domain };
       },
 
-      async claimPlanForCommit(domainInput, planId) {
+      async claimPlanForCommit(domainInput, planId, opts = {}) {
         const domain = normalizeDomain(domainInput);
         if (typeof planId !== "string" || !planId.trim()) {
           return { claimed: false, reason: "Invalid planId" };
         }
+        const mode = opts?.mode === "reject" ? "reject" : "commit";
         const lockKey = `plan_commit:${domain}:${planId}`;
         const nowMs = Date.now();
         const expiresAt = nowMs + EXECUTION_LOCK_TTL_MS;
@@ -1364,7 +1619,8 @@ export function createD1Store(d1Binding, options = {}) {
         if (
           !freshPlan ||
           String(freshPlan.shopDomain || "").toLowerCase() !== domain ||
-          TERMINAL_PLAN_STATUSES.has(freshPlan.status)
+          TERMINAL_PLAN_STATUSES.has(freshPlan.status) ||
+          (freshPlan.status !== "PLANNED" && freshPlan.status !== "PENDING_APPROVAL")
         ) {
           await d1Binding
             .prepare("DELETE FROM execution_locks WHERE lock_key = ? AND owner_id = ?")
@@ -1377,8 +1633,30 @@ export function createD1Store(d1Binding, options = {}) {
               ? "Plan not found in D1"
               : String(freshPlan.shopDomain || "").toLowerCase() !== domain
                 ? "Plan does not belong to shop"
-                : `Plan is already in terminal status ${freshPlan.status}`,
+                : freshPlan.status === "COMMITTING"
+                  ? "Plan commit is already in progress (COMMITTING)"
+                  : TERMINAL_PLAN_STATUSES.has(freshPlan.status)
+                    ? `Plan is already in terminal status ${freshPlan.status}`
+                    : `Plan cannot be claimed from status ${freshPlan.status}`,
           };
+        }
+
+        if (mode === "commit") {
+          const committingPlan = {
+            ...freshPlan,
+            status: "COMMITTING",
+            preCommitStatus: freshPlan.status,
+            committingStartedAt: new Date().toISOString(),
+          };
+          try {
+            await preparePlanUpsert(d1Binding, committingPlan).run();
+          } catch (err) {
+            await d1Binding
+              .prepare("DELETE FROM execution_locks WHERE lock_key = ? AND owner_id = ?")
+              .bind(lockKey, lockOwnerId)
+              .run();
+            throw err;
+          }
         }
 
         state.plans[planId] = freshPlan;
@@ -1451,6 +1729,7 @@ export function createD1Store(d1Binding, options = {}) {
         if (
           !freshSnapshot ||
           String(freshSnapshot.shopDomain || "").toLowerCase() !== domain ||
+          freshSnapshot.status === "COMMITTING" ||
           freshSnapshot.status === "ROLLED_BACK" ||
           Boolean(freshSnapshot.rolledBackAt)
         ) {
@@ -1458,6 +1737,17 @@ export function createD1Store(d1Binding, options = {}) {
             .prepare("DELETE FROM execution_locks WHERE lock_key = ? AND owner_id = ?")
             .bind(lockKey, lockOwnerId)
             .run();
+          if (
+            freshSnapshot &&
+            String(freshSnapshot.shopDomain || "").toLowerCase() === domain &&
+            freshSnapshot.status === "COMMITTING"
+          ) {
+            return {
+              claimed: false,
+              status: "COMMIT_IN_PROGRESS",
+              reason: "Commit is still in progress for this snapshot",
+            };
+          }
           return {
             claimed: false,
             status: !freshSnapshot ? "NOT_FOUND" : freshSnapshot.status || "ROLLED_BACK",
@@ -1517,6 +1807,8 @@ export function createD1Store(d1Binding, options = {}) {
         dirtySnapshots.delete(record.snapshotId);
         return clone(record);
       },
+
+      claimWebhookDelivery,
     };
 
     function hasDirtyWrites() {
@@ -1541,6 +1833,8 @@ export function createD1Store(d1Binding, options = {}) {
 
       if (deletedShops.size > 0) {
         await ensureExecutionLocksTable();
+        await ensureOAuthStatesTable();
+        await ensureProcessedWebhooksTable();
       }
       for (const domain of deletedShops) {
         statements.push(...prepareDeleteShopStatements(d1Binding, domain));
@@ -1703,6 +1997,7 @@ export function createD1Store(d1Binding, options = {}) {
     getOrCreateSigningKeys,
     putOAuthState,
     consumeOAuthState,
+    claimWebhookDelivery,
     acquireLock,
     releaseLock,
     hydrateShopCache,

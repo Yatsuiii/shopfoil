@@ -164,11 +164,30 @@ function isNumericLookingField(field) {
   if (typeof field !== "string" || !field) {
     return false;
   }
+  if (field.startsWith("metafield:")) {
+    return false;
+  }
   const lower = field.toLowerCase();
   if (lower === "price" || lower === "discount" || lower === "percentage") {
     return true;
   }
   return NUMERIC_FIELD_SUFFIXES.some((suffix) => field.endsWith(suffix));
+}
+
+function lookupRollingBaseline(rollingBaselines, entityId) {
+  if (!rollingBaselines || !entityId) {
+    return null;
+  }
+  if (rollingBaselines instanceof Map) {
+    return rollingBaselines.get(entityId) ?? null;
+  }
+  if (
+    typeof rollingBaselines === "object" &&
+    Object.prototype.hasOwnProperty.call(rollingBaselines, entityId)
+  ) {
+    return rollingBaselines[entityId] ?? null;
+  }
+  return null;
 }
 
 function extractDiscountPct(change) {
@@ -219,8 +238,10 @@ function makeViolation(code, severity, entityId, message, field, before, after) 
  *
  * @param {Record<string, unknown>} policy
  * @param {{ operation?: string, changes?: Array<Record<string, unknown>> }} diff
+ * @param {{ rollingBaselines?: Record<string, { baselinePriceCents: number, since?: string } | number> | Map<string, { baselinePriceCents: number, since?: string } | number> }} [options]
  */
-export function evaluatePolicy(policy, diff) {
+export function evaluatePolicy(policy, diff, options = {}) {
+  const rollingBaselines = options?.rollingBaselines ?? null;
   const violations = [];
   let maxPriceDropPctObserved = 0;
   let maxDiscountPctObserved = 0;
@@ -533,6 +554,46 @@ export function evaluatePolicy(policy, diff) {
                 afterRaw,
               ),
             );
+          }
+
+          const baselineEntry = lookupRollingBaseline(rollingBaselines, entityId);
+          const baselinePriceCents =
+            typeof baselineEntry === "number"
+              ? baselineEntry
+              : baselineEntry?.baselinePriceCents;
+          if (isFiniteNumber(baselinePriceCents) && baselinePriceCents > beforeCents) {
+            const cumulativeDropPct =
+              ((baselinePriceCents - afterCents) / baselinePriceCents) * 100;
+            const compareCumulativeDrop = cleanPctForCompare(cumulativeDropPct);
+            const roundedCumulativeDrop = roundPct(cumulativeDropPct);
+            if (roundedCumulativeDrop > maxPriceDropPctObserved) {
+              maxPriceDropPctObserved = roundedCumulativeDrop;
+            }
+            if (compareCumulativeDrop > effectivePolicy.maxPriceDropPct) {
+              violations.push(
+                makeViolation(
+                  "CUMULATIVE_PRICE_DROP_EXCEEDS_MAX",
+                  "DENY",
+                  entityId,
+                  `Cumulative price drop of ${roundedCumulativeDrop}% from 24h baseline ${baselinePriceCents} cents exceeds hard limit of ${effectivePolicy.maxPriceDropPct}%`,
+                  field,
+                  baselinePriceCents,
+                  afterRaw,
+                ),
+              );
+            } else if (compareCumulativeDrop > effectivePolicy.approvalPriceDropPct) {
+              violations.push(
+                makeViolation(
+                  "CUMULATIVE_PRICE_DROP_REQUIRES_APPROVAL",
+                  "NEEDS_APPROVAL",
+                  entityId,
+                  `Cumulative price drop of ${roundedCumulativeDrop}% from 24h baseline ${baselinePriceCents} cents exceeds approval threshold of ${effectivePolicy.approvalPriceDropPct}%`,
+                  field,
+                  baselinePriceCents,
+                  afterRaw,
+                ),
+              );
+            }
           }
         } else if (deltaPct > 0) {
           const compareIncrease = cleanPctForCompare(deltaPct);

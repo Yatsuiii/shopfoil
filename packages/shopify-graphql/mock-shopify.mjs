@@ -7,6 +7,8 @@ const VALID_FAULT_MODES = new Set([
   "throttle_once",
 ]);
 
+const VALID_PRODUCT_STATUSES = new Set(["ACTIVE", "DRAFT", "ARCHIVED", "UNLISTED"]);
+
 function deepClone(value) {
   return JSON.parse(JSON.stringify(value));
 }
@@ -760,11 +762,30 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
           extensions: buildCostExtension(10),
         });
       }
+      if (input.status !== undefined) {
+        const normalizedStatus = String(input.status).trim().toUpperCase();
+        if (!VALID_PRODUCT_STATUSES.has(normalizedStatus)) {
+          return makeJsonResponse(200, {
+            data: {
+              productUpdate: {
+                product: null,
+                userErrors: [
+                  {
+                    field: ["status"],
+                    message: `Invalid product status: ${input.status}`,
+                  },
+                ],
+              },
+            },
+            extensions: buildCostExtension(10),
+          });
+        }
+      }
       if (input.title !== undefined) {
         product.title = String(input.title);
       }
       if (input.status !== undefined) {
-        product.status = String(input.status).toUpperCase();
+        product.status = String(input.status).trim().toUpperCase();
       }
       if (input.tags !== undefined) {
         product.tags = Array.isArray(input.tags)
@@ -1176,6 +1197,38 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
     // --- Queries ---
     if (queryStr.includes("nodes(ids:")) {
       const ids = Array.isArray(variables.ids) ? variables.ids : [];
+      const isVariantRead = queryStr.includes("ShopFoilReadVariants");
+      const isProductRead = queryStr.includes("ShopFoilReadProducts");
+      const requestedQueryCost = isVariantRead
+        ? ids.length * 29
+        : isProductRead
+          ? ids.length * 80
+          : Math.max(4, ids.length * 2);
+      if ((isVariantRead || isProductRead) && requestedQueryCost > 1000) {
+        return makeJsonResponse(200, {
+          errors: [
+            {
+              message: `Query cost is ${requestedQueryCost}, which exceeds the single query max cost limit (1000).`,
+              extensions: {
+                code: "MAX_COST_EXCEEDED",
+                cost: requestedQueryCost,
+                maxCost: 1000,
+              },
+            },
+          ],
+          extensions: {
+            cost: {
+              requestedQueryCost,
+              actualQueryCost: null,
+              throttleStatus: {
+                maximumAvailable,
+                currentlyAvailable,
+                restoreRate,
+              },
+            },
+          },
+        });
+      }
       const nodes = ids.map((id) => {
         const variant = state.variants.find((v) => v.id === id);
         if (variant) {
@@ -1189,7 +1242,7 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
       });
       return makeJsonResponse(200, {
         data: { nodes },
-        extensions: buildCostExtension(Math.max(4, ids.length * 2)),
+        extensions: buildCostExtension(requestedQueryCost),
       });
     }
 
@@ -1270,6 +1323,38 @@ export function createMockShopifyGraphQL({ seedStore, faultMode = null } = {}) {
       return makeJsonResponse(200, {
         data: { product: result },
         extensions: buildCostExtension(5),
+      });
+    }
+
+    if (queryStr.includes("ShopFoilListSampleCatalog")) {
+      const rawFirst = Number(variables.first);
+      const first = Number.isFinite(rawFirst)
+        ? Math.max(1, Math.min(25, Math.floor(rawFirst)))
+        : 10;
+      const nodes = state.products.slice(0, first).map((p) => ({
+        id: p.id,
+        title: p.title,
+        status: p.status,
+        tags: [...p.tags],
+        variants: {
+          nodes: state.variants
+            .filter((v) => v.productId === p.id)
+            .slice(0, 5)
+            .map((v) => ({
+              id: v.id,
+              title: v.title,
+              sku: v.sku,
+              price: v.price,
+            })),
+        },
+      }));
+      return makeJsonResponse(200, {
+        data: {
+          products: {
+            nodes,
+          },
+        },
+        extensions: buildCostExtension(Math.max(6, nodes.length * 4)),
       });
     }
 

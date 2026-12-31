@@ -42,7 +42,7 @@ const DEFAULT_PLANS_FALLBACK = {
     priceUsdMonthly: 29,
     priceLabel: "$29/mo",
     trialDays: 14,
-    summary: "14-day free trial via Shopify App Pricing",
+    summary: "$29/mo via Shopify App Pricing (14-day free trial for eligible stores)",
     highlights: [
       "Everything in Free",
       "Guarded live commits & Shopify Admin approval queue",
@@ -981,7 +981,7 @@ function renderTokensAndSetup() {
   if (manageBtn) {
     if (pricingUrl) {
       manageBtn.classList.remove("hidden");
-      manageBtn.textContent = billing?.active ? "Manage billing" : "Start 14-day Pro trial";
+      manageBtn.textContent = billing?.active ? "Manage billing" : "Upgrade to Pro";
     } else {
       manageBtn.classList.add("hidden");
     }
@@ -1019,9 +1019,9 @@ function renderTokensAndSetup() {
         billingBanner.className = "p-banner p-banner-warning";
         billingBanner.innerHTML = `
           <div class="p-banner-body">
-            <strong>Free dry-run plan active.</strong> Start your 14-day Pro trial ($29/mo) to run guarded live commits and 1-click rollbacks.
+            <strong>Free dry-run plan active.</strong> $29/mo via Shopify App Pricing (14-day free trial for eligible stores) to run guarded live commits and 1-click rollbacks.
           </div>
-          ${pricingUrl ? `<div class="p-banner-actions"><button type="button" class="p-btn p-btn-primary p-btn-sm" data-action="open-pricing">Start 14-day Pro trial</button></div>` : ""}
+          ${pricingUrl ? `<div class="p-banner-actions"><button type="button" class="p-btn p-btn-primary p-btn-sm" data-action="open-pricing">Upgrade to Pro</button></div>` : ""}
         `;
       }
     } else {
@@ -1057,7 +1057,7 @@ function renderTokensAndSetup() {
             ctaLabel = pricingUrl ? "Manage plan" : "Included";
             ctaDisabled = !pricingUrl;
           } else {
-            ctaLabel = pricingUrl ? "Start 14-day Pro trial" : "Billing unavailable";
+            ctaLabel = pricingUrl ? "Upgrade to Pro" : "Billing unavailable";
             ctaDisabled = !pricingUrl;
           }
         } else {
@@ -1079,7 +1079,7 @@ function renderTokensAndSetup() {
 
         const defaultMeta = isFree
           ? "Read-only dry-run diffs & policy rules"
-          : `${p.trialDays || 14}-day free trial via Shopify App Pricing`;
+          : "$29/mo via Shopify App Pricing (14-day free trial for eligible stores)";
 
         return `
           <div class="p-pricing-card ${isPro ? "p-pricing-card-featured" : ""}">
@@ -1127,9 +1127,9 @@ function renderGlobalBillingBanner() {
     banner.className = "p-banner p-banner-warning";
     banner.innerHTML = `
       <div class="p-banner-body">
-        <strong>Free dry-run plan active.</strong> Start your 14-day Pro trial ($29/mo) to run guarded live commits and 1-click rollbacks.
+        <strong>Free dry-run plan active.</strong> $29/mo via Shopify App Pricing (14-day free trial for eligible stores) to run guarded live commits and 1-click rollbacks.
       </div>
-      ${pricingUrl ? `<div class="p-banner-actions"><button type="button" class="p-btn p-btn-primary p-btn-sm" data-action="open-pricing">Start 14-day Pro trial</button></div>` : ""}
+      ${pricingUrl ? `<div class="p-banner-actions"><button type="button" class="p-btn p-btn-primary p-btn-sm" data-action="open-pricing">Upgrade to Pro</button></div>` : ""}
     `;
     banner.classList.remove("hidden");
     return;
@@ -1210,7 +1210,7 @@ function handleWriteActionError(res, fallbackMessage) {
     showToast(
       res?.data?.reason ||
         res?.data?.error ||
-        "Pro subscription required for live writes and rollbacks. Start your 14-day Pro trial ($29/mo).",
+        "Pro subscription required for live writes and rollbacks. Upgrade to Pro ($29/mo via Shopify App Pricing; 14-day free trial for eligible stores).",
       "warn"
     );
     return;
@@ -1450,6 +1450,262 @@ function closeReceiptModal() {
   const modal = document.getElementById("receipt-modal");
   if (modal) {
     modal.classList.add("hidden");
+  }
+}
+
+function setLivePreviewError(message) {
+  const banner = document.getElementById("live-preview-error");
+  if (!banner) {
+    return;
+  }
+  if (!message) {
+    banner.textContent = "";
+    banner.classList.add("hidden");
+    return;
+  }
+  banner.textContent = message;
+  banner.classList.remove("hidden");
+}
+
+function syncLivePreviewOperationFields() {
+  const op = document.getElementById("preview-operation-select")?.value || "price_update";
+  const priceWrap = document.getElementById("preview-fields-price");
+  const discountWrap = document.getElementById("preview-fields-discount");
+  if (priceWrap) {
+    priceWrap.classList.toggle("hidden", op !== "price_update");
+  }
+  if (discountWrap) {
+    discountWrap.classList.toggle("hidden", op !== "discount_plan");
+  }
+}
+
+function syncLivePreviewManualGidVisibility() {
+  const select = document.getElementById("preview-variant-select");
+  const manualWrap = document.getElementById("preview-manual-gid-wrap");
+  if (!select || !manualWrap) {
+    return;
+  }
+  manualWrap.classList.toggle("hidden", select.value !== "__manual__");
+}
+
+function normalizeSampleVariants(data) {
+  if (!data || typeof data !== "object") {
+    return [];
+  }
+  const out = [];
+  if (Array.isArray(data.variants)) {
+    for (const v of data.variants) {
+      const id = v?.variantId || v?.id || "";
+      if (!id) {
+        continue;
+      }
+      const label = v?.label || [v?.productTitle, v?.title].filter(Boolean).join(" / ") || v?.sku || id;
+      const priceCents =
+        typeof v?.priceCents === "number" && Number.isFinite(v.priceCents)
+          ? v.priceCents
+          : typeof v?.price === "string" || typeof v?.price === "number"
+            ? Math.round(Number(v.price) * 100)
+            : null;
+      out.push({ variantId: String(id), label: String(label), sku: v?.sku ? String(v.sku) : "", priceCents });
+    }
+    return out;
+  }
+  if (Array.isArray(data.products)) {
+    for (const p of data.products) {
+      const variants = Array.isArray(p?.variants) ? p.variants : [];
+      for (const v of variants) {
+        const id = v?.variantId || v?.id || "";
+        if (!id) {
+          continue;
+        }
+        const label = v?.label || [p?.title, v?.title].filter(Boolean).join(" / ") || v?.sku || id;
+        const priceCents =
+          typeof v?.priceCents === "number" && Number.isFinite(v.priceCents)
+            ? v.priceCents
+            : typeof v?.price === "string" || typeof v?.price === "number"
+              ? Math.round(Number(v.price) * 100)
+              : null;
+        out.push({ variantId: String(id), label: String(label), sku: v?.sku ? String(v.sku) : "", priceCents });
+      }
+    }
+  }
+  return out;
+}
+
+function populatePreviewVariantSelect(variants, helpText = "") {
+  const select = document.getElementById("preview-variant-select");
+  const helpEl = document.getElementById("preview-variant-help");
+  const priceInput = document.getElementById("preview-target-price");
+  if (!select) {
+    return;
+  }
+  const previousValue = select.value;
+  select.innerHTML = "";
+  for (const v of variants) {
+    const opt = document.createElement("option");
+    opt.value = v.variantId;
+    const priceSuffix =
+      typeof v.priceCents === "number" && Number.isFinite(v.priceCents)
+        ? ` (${(v.priceCents / 100).toFixed(2)})`
+        : "";
+    const skuSuffix = v.sku ? ` [${v.sku}]` : "";
+    opt.textContent = `${v.label}${skuSuffix}${priceSuffix}`;
+    if (typeof v.priceCents === "number" && Number.isFinite(v.priceCents)) {
+      opt.dataset.priceCents = String(v.priceCents);
+    }
+    select.appendChild(opt);
+  }
+  const manualOpt = document.createElement("option");
+  manualOpt.value = "__manual__";
+  manualOpt.textContent = "Enter Variant GID manually...";
+  select.appendChild(manualOpt);
+
+  if (variants.some((v) => v.variantId === previousValue)) {
+    select.value = previousValue;
+  } else if (variants.length > 0) {
+    select.value = variants[0].variantId;
+    if (priceInput && !priceInput.value && typeof variants[0].priceCents === "number") {
+      priceInput.value = (variants[0].priceCents / 100).toFixed(2);
+    }
+  } else {
+    select.value = "__manual__";
+  }
+
+  if (helpEl && helpText) {
+    helpEl.textContent = helpText;
+  }
+  syncLivePreviewManualGidVisibility();
+}
+
+async function openLivePreviewModal() {
+  const modal = document.getElementById("live-preview-modal");
+  if (!modal) {
+    return;
+  }
+  setLivePreviewError("");
+  syncLivePreviewOperationFields();
+  modal.classList.remove("hidden");
+
+  populatePreviewVariantSelect(
+    state.catalogVariants || [],
+    "Loading store variants from GET /api/catalog/sample..."
+  );
+
+  const sampleRes = await apiRequest("GET", "/api/catalog/sample");
+  if (sampleRes.ok && sampleRes.data) {
+    const sampleVariants = normalizeSampleVariants(sampleRes.data);
+    if (sampleVariants.length > 0) {
+      populatePreviewVariantSelect(
+        sampleVariants,
+        `Loaded ${sampleVariants.length} variant(s) from store catalog. Choose manual entry to paste any ProductVariant GID.`
+      );
+      return;
+    }
+  }
+
+  if (Array.isArray(state.catalogVariants) && state.catalogVariants.length > 0) {
+    populatePreviewVariantSelect(
+      state.catalogVariants,
+      "Loaded sandbox catalog variants. Choose manual entry to paste any ProductVariant GID."
+    );
+    return;
+  }
+
+  populatePreviewVariantSelect(
+    [],
+    "No sample variants returned. Enter a Shopify ProductVariant GID manually below."
+  );
+}
+
+function closeLivePreviewModal() {
+  const modal = document.getElementById("live-preview-modal");
+  if (modal) {
+    modal.classList.add("hidden");
+  }
+  setLivePreviewError("");
+}
+
+async function submitLivePreviewForm() {
+  const op = document.getElementById("preview-operation-select")?.value || "price_update";
+  const submitBtn = document.getElementById("btn-preview-submit");
+  setLivePreviewError("");
+
+  let payload;
+  if (op === "price_update") {
+    const selectVal = document.getElementById("preview-variant-select")?.value || "__manual__";
+    const manualVal = document.getElementById("preview-variant-gid")?.value?.trim() || "";
+    const variantId = selectVal === "__manual__" ? manualVal : selectVal;
+    if (!variantId) {
+      setLivePreviewError("Select a store variant or enter a valid ProductVariant GID.");
+      return;
+    }
+    const rawPrice = document.getElementById("preview-target-price")?.value;
+    const priceNum = Number(rawPrice);
+    if (rawPrice === "" || rawPrice === undefined || !Number.isFinite(priceNum) || priceNum < 0) {
+      setLivePreviewError("Enter a valid non-negative target price in store currency.");
+      return;
+    }
+    const priceCents = Math.round(priceNum * 100);
+    payload = {
+      operation: "price_update",
+      inputs: [{ variantId, priceCents }]
+    };
+  } else {
+    const code = document.getElementById("preview-discount-code")?.value?.trim() || "";
+    const title = document.getElementById("preview-discount-title")?.value?.trim() || "";
+    const rawPct = document.getElementById("preview-discount-pct")?.value;
+    const percentage = Number(rawPct);
+    if (!code) {
+      setLivePreviewError("Enter a discount code (for example SPRING15).");
+      return;
+    }
+    if (rawPct === "" || rawPct === undefined || !Number.isFinite(percentage) || percentage < 0 || percentage > 100) {
+      setLivePreviewError("Enter a valid discount percentage between 0 and 100.");
+      return;
+    }
+    const entry = { code, percentage };
+    if (title) {
+      entry.title = title;
+    }
+    payload = {
+      operation: "discount_plan",
+      inputs: [entry]
+    };
+  }
+
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Running preview...";
+  }
+  try {
+    const res = await apiRequest("POST", "/api/plans/preview", payload);
+    if (!res.ok) {
+      setLivePreviewError(
+        res.data?.error || res.data?.reason || `Dry-run preview failed (HTTP ${res.status})`
+      );
+      return;
+    }
+    const planId = res.data?.planId || res.data?.plan_id || null;
+    const status = res.data?.status || res.data?.decision || "PLANNED";
+    const toastKind = status === "DENIED" ? "err" : status === "PENDING_APPROVAL" ? "warn" : "ok";
+
+    closeLivePreviewModal();
+    state.planFilter = "ALL";
+    state.planSearch = "";
+    const searchInput = document.getElementById("plan-search-input");
+    if (searchInput) {
+      searchInput.value = "";
+    }
+    state.selectedPlanId = planId;
+    syncFilterChips();
+    switchTab("approvals");
+    await refreshData();
+    showToast(`Dry-run preview complete: ${status}${planId ? ` (${planId})` : ""}`, toastKind);
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Run dry-run preview";
+    }
   }
 }
 
@@ -1739,6 +1995,29 @@ function bindEvents() {
     refreshData().then(() => showToast("Refreshed ledger state", "ok"));
   });
 
+  document.getElementById("btn-new-preview")?.addEventListener("click", () => {
+    openLivePreviewModal();
+  });
+
+  document.getElementById("preview-operation-select")?.addEventListener("change", () => {
+    setLivePreviewError("");
+    syncLivePreviewOperationFields();
+  });
+
+  document.getElementById("preview-variant-select")?.addEventListener("change", (e) => {
+    syncLivePreviewManualGidVisibility();
+    const opt = e.currentTarget.selectedOptions?.[0];
+    const priceInput = document.getElementById("preview-target-price");
+    if (opt?.dataset?.priceCents && priceInput) {
+      priceInput.value = (Number(opt.dataset.priceCents) / 100).toFixed(2);
+    }
+  });
+
+  document.getElementById("live-preview-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await submitLivePreviewForm();
+  });
+
   const simBtn = document.getElementById("btn-simulate-menu");
   const simPop = document.getElementById("simulate-popover");
   simBtn?.addEventListener("click", (e) => {
@@ -1891,12 +2170,19 @@ function bindEvents() {
 
     if (e.target.closest("[data-close-rollback-modal='true']")) {
       closeRollbackConflictModal();
+      return;
+    }
+
+    if (e.target.closest("[data-close-preview-modal='true']")) {
+      closeLivePreviewModal();
     }
   });
 
   document.getElementById("btn-modal-close")?.addEventListener("click", closeReceiptModal);
   document.getElementById("btn-rollback-modal-close")?.addEventListener("click", closeRollbackConflictModal);
   document.getElementById("btn-rollback-modal-cancel")?.addEventListener("click", closeRollbackConflictModal);
+  document.getElementById("btn-preview-modal-close")?.addEventListener("click", closeLivePreviewModal);
+  document.getElementById("btn-preview-modal-cancel")?.addEventListener("click", closeLivePreviewModal);
   document.getElementById("btn-rollback-modal-force")?.addEventListener("click", async (e) => {
     const modalState = state.rollbackConflictModal;
     if (!modalState?.snapshotId) {
@@ -1914,6 +2200,7 @@ function bindEvents() {
     if (e.key === "Escape") {
       closeReceiptModal();
       closeRollbackConflictModal();
+      closeLivePreviewModal();
       closeSimulatePopover();
     }
   });

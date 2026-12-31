@@ -73,40 +73,47 @@ Single-store pricing per Shopify store installation, billed natively through Sho
 TEST CREDENTIALS & PREREQUISITES
 - No external account or separate login is required. ShopFoil embeds directly inside Shopify Admin using Shopify Managed Installation, App Bridge session tokens, and Shopify App Pricing.
 - Ensure the development store has at least 2 products with variants priced above $10.00 (optional: add tag "vip-locked" to 1 product to test locked-tag blocking).
+- No curl, CLI, or external terminal is required for reviewer testing; every step runs directly inside the embedded Shopify Admin UI.
 
 STEP-BY-STEP REVIEWER VERIFICATION
 1. Install and Embedded Load
    - Install ShopFoil on the development store and open it inside Shopify Admin.
    - Confirm the embedded UI loads inside Shopify Admin with the store myshopify.com domain in the header and "Live" + "GraphQL 2026-10" badges.
-   - Confirm the top-level banner shows the Free dry-run plan status with a "Start 14-day Pro trial" action before a subscription is activated.
+   - Confirm the top-level banner shows the Free dry-run plan status with an "Upgrade to Pro" action ($29/mo via Shopify App Pricing, 14-day free trial for eligible stores) before a subscription is activated.
 
 2. Billing / Shopify App Pricing
-   - Click "Start 14-day Pro trial" in the banner (or open "Connect Claude Code / Cursor" -> Shopify App Pricing) to open the Shopify App Pricing page.
-   - Approve the test Pro subscription ($29/mo with a 14-day free trial) and return to ShopFoil to confirm the active plan status banner.
+   - Click "Upgrade to Pro" in the banner (or open "Connect Claude Code / Cursor" -> Shopify App Pricing) to open the Shopify App Pricing page.
+   - Approve the test Pro subscription ($29/mo via Shopify App Pricing; 14-day free trial for eligible stores) and return to ShopFoil to confirm the active plan status banner.
 
 3. Configure Store Guardrails
    - Open the "Store Guardrails" tab.
    - Confirm the Enforcement boundary callout clearly states that ShopFoil only governs writes routed through ShopFoil MCP or API tokens.
-   - Review default rules (Max price drop: 20%, Minimum price floor: $1.00, Approval price drop threshold: 10%, Protected tags: vip-locked, map-enforced, do-not-discount).
+   - Review default rules (Max price drop: 20%, Minimum price floor: 1.00 store currency, Approval price drop threshold: 10%, Protected tags: vip-locked, map-enforced, do-not-discount).
+   - Confirm the protected tags helper notes that protected tags and collections block direct variant price and product catalog mutations on tagged products routed through ShopFoil, while storewide discount codes are governed by Max discount % and optional human approval.
    - Edit a threshold (for example, change Max price drop to 25%), click "Save" on the contextual Save Bar, reload, and confirm persistence.
 
-4. Mint a Store MCP API Token
-   - Open "Connect Claude Code / Cursor", enter a token label (for example, "Reviewer Test"), and click "Create API token".
-   - Copy the generated sf_tok_... Bearer token (shown once).
-
-5. Test Dry-Run Preview, Hard Deny (0 Writes), and Human Approval
-   - Using either shopfoil-mcp (SHOPFOIL_URL=https://shopfoil.agentreceipts.tech and SHOPFOIL_TOKEN=<token>) or a direct POST to /api/plans/preview with Authorization: Bearer <token>:
-     a) Submit a -45% price drop on a test variant. Confirm decision "DENY" / status "DENIED", verify it appears under "Approvals & Dry-Run Diffs" as "Blocked", and confirm 0 writes occurred in Shopify Admin Products.
-     b) Submit a -15% price drop on a test variant. Confirm decision "NEEDS_APPROVAL" / status "PENDING_APPROVAL" with 0 writes. Confirm an API token attempting POST /api/plans/<planId>/approve receives HTTP 403 (tokens cannot self-approve).
-     c) In Shopify Admin under "Approvals & Dry-Run Diffs", click the pending row to inspect the before/after SKU diff, then click "Approve & apply".
+4. Test Dry-Run Preview, Hard Deny (0 Writes), Approval, Commit, and Read-Back in the UI
+   - Click "New dry-run preview" in the top-right page actions (no curl or CLI required).
+   - Select operation "Price update", pick a real store variant from the dropdown (populated by GET /api/catalog/sample; manual Variant GID entry is also supported), and test these scenarios:
+     a) Enter a price ~45% below the variant's current price and click "Run dry-run preview". Confirm the modal closes, the Approvals tab opens with the new plan highlighted as "Blocked" (DENY), and confirm 0 writes occurred in Shopify Admin Products.
+     b) Click "New dry-run preview" again, select the same variant, and enter a price ~15% below current price. Click "Run dry-run preview". Confirm the plan appears as "Pending approval" (NEEDS_APPROVAL) with 0 writes executed.
+     c) In "Approvals & Dry-Run Diffs", inspect the highlighted before/after SKU diff, then click "Approve & apply".
      d) Confirm the variant price updates in Shopify Admin Products and ShopFoil records a verified GraphQL read-back check.
+   - Optional discount test: click "New dry-run preview", select "Discount code", enter a code (for example, REVIEW15) and percentage (for example, 15%), preview, approve, and verify that rolling back a ShopFoil-created discount code deactivates (EXPIRED) it rather than hard-deleting it from Shopify history.
 
-6. Verify Signed Ed25519 Receipt and 1-Click Rollback
+5. Verify Signed Ed25519 Receipt and 1-Click Rollback
    - Open "Snapshots & 1-Click Rollback".
-   - Click "Inspect receipt" and click "Verify signature" to confirm "Valid Ed25519 signature".
+   - Click "Inspect receipt" and click "Verify signature" to confirm "Valid Ed25519 signature" (in live mode verification runs against the ShopFoil backend trusted key; the exported JSON receipt can also be verified offline with the store public key from GET /api/overview).
    - Click "1-click rollback" on the snapshot. Confirm the variant price in Shopify Admin Products returns to its exact pre-write value and the snapshot status updates to "Rolled back".
 
-7. Token Revocation and Uninstall
-   - In "Connect Claude Code / Cursor", click "Revoke" on the test token and confirm subsequent API calls with that token return HTTP 401.
+6. Optional MCP Token Minting, Revocation, and Uninstall
+   - Open "Connect Claude Code / Cursor", enter a token label (for example, "Reviewer Test"), and click "Create API token" to confirm a one-time sf_tok_... Bearer token is minted.
+   - Click "Revoke" on the test token to confirm revocation (subsequent API calls return HTTP 401; API tokens also cannot self-approve PENDING_APPROVAL plans or execute force=true rollbacks, returning HTTP 403).
    - Uninstall the app; confirm POST /webhooks/app/uninstalled clears stored tokens, revokes all active Store MCP API tokens, and compliance webhooks (/webhooks/customers/data_request, /webhooks/customers/redact, /webhooks/shop/redact) enforce HMAC-SHA256 verification and purge store data on shop/redact.
 ```
+
+## Owner Pre-Submission Checklist
+
+- Publish/deploy CLI package `shopfoil-mcp` `v0.1.2` (with HTTPS enforcement, `SHOPFOIL_TIMEOUT_MS`, concurrent stdio dispatch with `notifications/cancelled`, and `--persist` signing-key sidecar durability).
+- Confirm Cloudflare/Shopify IP allowlist covers `AS13335` if any store or partner firewall restricts egress.
+- Capture fresh live embedded screenshots inside Shopify Admin after deploying the updated UI (`New dry-run preview` modal, `Upgrade to Pro` billing CTA, `store currency` label, and zero Google Fonts requests).

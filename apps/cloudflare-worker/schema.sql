@@ -53,7 +53,25 @@ CREATE TABLE IF NOT EXISTS execution_locks (
   expires_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS oauth_states (
+  state TEXT PRIMARY KEY,
+  shop_domain TEXT NOT NULL,
+  data_json TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS processed_webhooks (
+  webhook_id TEXT PRIMARY KEY,
+  topic TEXT NOT NULL,
+  shop_domain TEXT,
+  received_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_plans_shop_domain ON plans (shop_domain);
 CREATE INDEX IF NOT EXISTS idx_snapshots_shop_domain ON snapshots (shop_domain);
 CREATE INDEX IF NOT EXISTS idx_receipts_shop_domain ON receipts (shop_domain);
 CREATE INDEX IF NOT EXISTS idx_api_tokens_shop_domain ON api_tokens (shop_domain);
+CREATE INDEX IF NOT EXISTS idx_oauth_states_expires ON oauth_states (expires_at);
+CREATE INDEX IF NOT EXISTS idx_oauth_states_shop ON oauth_states (shop_domain);
+CREATE INDEX IF NOT EXISTS idx_processed_webhooks_expires ON processed_webhooks (expires_at);

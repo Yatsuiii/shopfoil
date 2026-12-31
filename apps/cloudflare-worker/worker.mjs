@@ -157,14 +157,15 @@ function extractBearerToken(request) {
 }
 
 function extractWebhookShopDomain(request, rawBodyBuffer) {
+  const candidates = [];
   if (rawBodyBuffer && rawBodyBuffer.length > 0) {
     try {
       const parsed = JSON.parse(rawBodyBuffer.toString("utf8"));
       if (typeof parsed?.shop_domain === "string" && parsed.shop_domain.trim()) {
-        return parsed.shop_domain.trim().toLowerCase();
+        candidates.push(parsed.shop_domain.trim().toLowerCase());
       }
       if (typeof parsed?.myshopify_domain === "string" && parsed.myshopify_domain.trim()) {
-        return parsed.myshopify_domain.trim().toLowerCase();
+        candidates.push(parsed.myshopify_domain.trim().toLowerCase());
       }
     } catch {
       // Fall through to header inspection; server.mjs will report JSON/HMAC errors.
@@ -172,9 +173,117 @@ function extractWebhookShopDomain(request, rawBodyBuffer) {
   }
   const headerShop = request.headers.get("x-shopify-shop-domain");
   if (typeof headerShop === "string" && headerShop.trim()) {
-    return headerShop.trim().toLowerCase();
+    for (const part of headerShop.split(",")) {
+      const cleaned = part.trim().toLowerCase();
+      if (cleaned) {
+        candidates.push(cleaned);
+      }
+    }
   }
-  return null;
+  return candidates.find((domain) => isValidShopDomain(domain)) || null;
+}
+
+function safeDecodePathParam(value) {
+  if (typeof value !== "string" || !value) {
+    return null;
+  }
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function resolveHydrationOptions(method, pathname, rawBodyBuffer, isWebhookRoute) {
+  if (isWebhookRoute) {
+    if (method === "POST" && pathname === "/webhooks/shop/redact") {
+      return {
+        scope: "webhook_redact",
+        targetPlanId: null,
+        targetSnapshotId: null,
+        targetReceiptId: null,
+      };
+    }
+    return {
+      scope: "minimal",
+      targetPlanId: null,
+      targetSnapshotId: null,
+      targetReceiptId: null,
+    };
+  }
+
+  if (
+    pathname === "/api/policy" ||
+    pathname === "/api/billing" ||
+    pathname === "/api/tokens" ||
+    pathname.startsWith("/api/tokens/") ||
+    pathname === "/api/catalog/sample" ||
+    pathname === "/auth/token-exchange" ||
+    pathname.startsWith("/api/auth/")
+  ) {
+    return {
+      scope: "minimal",
+      targetPlanId: null,
+      targetSnapshotId: null,
+      targetReceiptId: null,
+    };
+  }
+
+  if (method === "POST" && pathname === "/api/plans/preview") {
+    return {
+      scope: "plan_preview",
+      targetPlanId: null,
+      targetSnapshotId: null,
+      targetReceiptId: null,
+    };
+  }
+
+  const planActionMatch = pathname.match(/^\/api\/plans\/([^/]+)\/(?:commit|approve|reject)$/);
+  if (method === "POST" && planActionMatch) {
+    return {
+      scope: "single_plan",
+      targetPlanId: safeDecodePathParam(planActionMatch[1]),
+      targetSnapshotId: null,
+      targetReceiptId: null,
+    };
+  }
+
+  const snapshotRollbackMatch = pathname.match(/^\/api\/snapshots\/([^/]+)\/rollback$/);
+  if (method === "POST" && snapshotRollbackMatch) {
+    return {
+      scope: "single_snapshot",
+      targetPlanId: null,
+      targetSnapshotId: safeDecodePathParam(snapshotRollbackMatch[1]),
+      targetReceiptId: null,
+    };
+  }
+
+  if (method === "POST" && pathname === "/api/receipts/verify") {
+    let targetReceiptId = null;
+    if (rawBodyBuffer && rawBodyBuffer.length > 0) {
+      try {
+        const parsed = JSON.parse(rawBodyBuffer.toString("utf8"));
+        if (typeof parsed?.receiptId === "string" && parsed.receiptId.trim()) {
+          targetReceiptId = parsed.receiptId.trim();
+        }
+      } catch {
+        // Leave targetReceiptId null; server.mjs will report JSON errors.
+      }
+    }
+    return {
+      scope: "single_receipt",
+      targetPlanId: null,
+      targetSnapshotId: null,
+      targetReceiptId,
+    };
+  }
+
+  return {
+    scope: "full",
+    targetPlanId: null,
+    targetSnapshotId: null,
+    targetReceiptId: null,
+  };
 }
 
 function isAdapterOperationRoute(method, pathname) {
@@ -189,7 +298,7 @@ function isAdapterOperationRoute(method, pathname) {
 }
 
 function isShopifyGraphQLRoute(method, pathname) {
-  if (method === "GET" && pathname === "/api/billing") {
+  if (method === "GET" && (pathname === "/api/billing" || pathname === "/api/catalog/sample")) {
     return true;
   }
   return isAdapterOperationRoute(method, pathname);
@@ -337,9 +446,9 @@ async function exchangeManagedInstallToken({
   });
 
   if (!response.ok) {
-    const errText = await response.text().catch(() => "");
+    await response.body?.cancel?.().catch(() => {});
     const err = new Error(
-      `Shopify Managed Install token exchange failed with status ${response.status}: ${errText.slice(0, 200)}`,
+      `Shopify Managed Install token exchange failed with status ${response.status}`,
     );
     if (response.status === 400 || response.status === 401) {
       err.statusCode = 401;
@@ -381,10 +490,8 @@ async function refreshShopifyOfflineToken({
   });
 
   if (!response.ok) {
-    const errText = await response.text().catch(() => "");
-    const err = new Error(
-      `Shopify offline token refresh failed with status ${response.status}: ${errText.slice(0, 200)}`,
-    );
+    await response.body?.cancel?.().catch(() => {});
+    const err = new Error(`Shopify offline token refresh failed with status ${response.status}`);
     err.statusCode = 502;
     throw err;
   }
@@ -570,6 +677,8 @@ export function createWorkerHandler(overrides = {}) {
             headers: {
               "Content-Type": "text/html; charset=utf-8",
               "Content-Security-Policy": cspHeader,
+              "X-Content-Type-Options": "nosniff",
+              "Referrer-Policy": "strict-origin-when-cross-origin",
               "Cache-Control": "no-store",
             },
           });
@@ -581,6 +690,8 @@ export function createWorkerHandler(overrides = {}) {
             headers: {
               "Content-Type": "text/css; charset=utf-8",
               "Content-Security-Policy": cspHeader,
+              "X-Content-Type-Options": "nosniff",
+              "Referrer-Policy": "strict-origin-when-cross-origin",
               "Cache-Control": "no-cache",
             },
           });
@@ -592,6 +703,8 @@ export function createWorkerHandler(overrides = {}) {
             headers: {
               "Content-Type": "application/javascript; charset=utf-8",
               "Content-Security-Policy": cspHeader,
+              "X-Content-Type-Options": "nosniff",
+              "Referrer-Policy": "strict-origin-when-cross-origin",
               "Cache-Control": "no-cache",
             },
           });
@@ -708,15 +821,19 @@ export function createWorkerHandler(overrides = {}) {
         }
 
         // 7. Hydrate request-scoped synchronous store mirror + durable signing keys
+        const hydrationOpts = resolveHydrationOptions(method, pathname, rawBodyBuffer, isWebhookRoute);
         let signingKeys;
         let session;
         if (isWebhookRoute) {
           signingKeys = WEBHOOK_UNUSED_SIGNING_KEYS;
-          session = await d1Store.hydrateShopCache(targetShopDomain, { skipSecretDecrypt: true });
+          session = await d1Store.hydrateShopCache(targetShopDomain, {
+            skipSecretDecrypt: true,
+            ...hydrationOpts,
+          });
         } else {
           [signingKeys, session] = await Promise.all([
             d1Store.getOrCreateSigningKeys(generateSigningKeyPair),
-            d1Store.hydrateShopCache(targetShopDomain),
+            d1Store.hydrateShopCache(targetShopDomain, hydrationOpts),
           ]);
         }
 
@@ -784,7 +901,10 @@ export function createWorkerHandler(overrides = {}) {
                 refreshToken: meta.refreshToken,
                 refreshTokenExpiresAt: meta.refreshTokenExpiresAt,
                 scope: tokenData.scope || REQUIRED_SCOPES.join(","),
-                installedAt: currentShop?.installedAt || new Date().toISOString(),
+                installedAt:
+                  !currentShop?.accessToken || currentShop?.uninstalledAt
+                    ? new Date().toISOString()
+                    : currentShop?.installedAt || new Date().toISOString(),
                 installMethod: "managed_token_exchange",
               });
               session.syncShopCache(updatedShop);

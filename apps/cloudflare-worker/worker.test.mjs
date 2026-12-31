@@ -802,12 +802,31 @@ describe("Cloudflare Workers + D1 Deployment Layer", () => {
       assert.equal(planClaimedCount, 1, "Exactly one concurrent caller may claim plan commit lock");
       assert.equal(planRejectedCount, 1, "Second concurrent caller must receive claimed: false");
 
-      // Release by winner allows subsequent claim
+      // Commit mode persists durable COMMITTING status so re-claim is refused even after lock release/expiry
       const winnerSession = planClaim1.claimed ? session1 : session2;
       await winnerSession.store.releasePlanLock(shop, "pln_lock_race_1");
       const planClaimAfterRelease = await session2.store.claimPlanForCommit(shop, "pln_lock_race_1");
-      assert.equal(planClaimAfterRelease.claimed, true);
-      await session2.store.releasePlanLock(shop, "pln_lock_race_1");
+      assert.equal(planClaimAfterRelease.claimed, false);
+      assert.equal(planClaimAfterRelease.status, "COMMITTING");
+
+      // Reject mode lock does NOT persist COMMITTING, so release allows subsequent claim
+      await encStore.savePlan({
+        planId: "pln_lock_race_reject_1",
+        shopDomain: shop,
+        status: "PLANNED",
+        createdAt: new Date().toISOString(),
+      });
+      const rejectClaim = await session1.store.claimPlanForCommit(shop, "pln_lock_race_reject_1", {
+        mode: "reject",
+      });
+      assert.equal(rejectClaim.claimed, true);
+      await session1.store.releasePlanLock(shop, "pln_lock_race_reject_1");
+      const reclaimAfterRejectRelease = await session2.store.claimPlanForCommit(
+        shop,
+        "pln_lock_race_reject_1",
+      );
+      assert.equal(reclaimAfterRejectRelease.claimed, true);
+      await session2.store.releasePlanLock(shop, "pln_lock_race_reject_1");
 
       const [snapClaim1, snapClaim2] = await Promise.all([
         session1.store.claimSnapshotForRollback(shop, "snp_lock_race_1"),

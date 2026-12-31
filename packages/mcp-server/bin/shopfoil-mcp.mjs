@@ -37,9 +37,11 @@ function printHelp() {
     "  -h, --help                Print this help text and exit.",
     "",
     "Environment:",
-    "  SHOPFOIL_URL              Remote ShopFoil backend URL (for example http://localhost:3000).",
+    "  SHOPFOIL_URL              Remote ShopFoil backend URL (https:// required except localhost).",
     "  SHOPFOIL_TOKEN            Bearer API token created in ShopFoil Admin.",
-    "  SHOPFOIL_SHOP             Optional default Shopify store domain."
+    "  SHOPFOIL_SHOP             Optional default Shopify store domain.",
+    "  SHOPFOIL_TIMEOUT_MS       Remote API request timeout in ms (default 30000).",
+    "  SHOPFOIL_ALLOW_INSECURE_HTTP  Set to true to allow non-localhost http:// in dev only."
   ].join("\n");
 
   process.stdout.write(`${text}\n`);
@@ -194,11 +196,18 @@ async function main() {
       process.exitCode = 1;
       return;
     }
-    backend = createRemoteBackend({
-      baseUrl: opts.url,
-      token: opts.token,
-      shopDomain: opts.shop
-    });
+    try {
+      backend = createRemoteBackend({
+        baseUrl: opts.url,
+        token: opts.token,
+        shopDomain: opts.shop
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[shopfoil-mcp] ${message}\n`);
+      process.exitCode = 1;
+      return;
+    }
     logStderr(`Starting stdio MCP server connected to ${backend.baseUrl}.`);
   }
 

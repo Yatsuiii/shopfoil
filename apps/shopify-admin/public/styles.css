@@ -90,6 +90,7 @@ s-app-nav {
 
 button:focus-visible,
 input:focus-visible,
+select:focus-visible,
 a:focus-visible {
   outline: 2px solid var(--p-color-focus);
   outline-offset: 1px;
@@ -299,11 +300,17 @@ a:focus-visible {
   color: var(--p-color-text-secondary);
 }
 
+select.p-input {
+  padding-right: 28px;
+  cursor: pointer;
+}
+
 .p-page-actions {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 /* Polaris Buttons */
@@ -1361,6 +1368,18 @@ a:focus-visible {
   padding: 16px;
   overflow-y: auto;
   flex: 1 1 auto;
+}
+
+.p-modal-card-sm {
+  width: min(560px, 100%);
+}
+
+.p-modal-note {
+  margin: 10px 0 0;
+}
+
+.p-modal-body .p-banner:last-child {
+  margin-bottom: 0;
 }
 
 .p-modal-pre {

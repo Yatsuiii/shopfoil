@@ -71,7 +71,7 @@ export function createMcpHandler(options) {
     }
   }
 
-  async function handleSingleMessage(message) {
+  async function handleSingleMessage(message, ctx = {}) {
     if (!message || typeof message !== "object" || Array.isArray(message)) {
       return makeError(null, JSONRPC_ERRORS.INVALID_REQUEST, "Invalid Request: expected JSON object.");
     }
@@ -141,7 +141,7 @@ export function createMcpHandler(options) {
           }
 
           try {
-            const toolResult = await executeTool(backend, toolName, args);
+            const toolResult = await executeTool(backend, toolName, args, { signal: ctx?.signal });
             return makeResult(id, toolResult);
           } catch (err) {
             if (err && err.code === JSONRPC_ERRORS.INVALID_PARAMS) {
@@ -201,24 +201,24 @@ export function createMcpHandler(options) {
     }
   }
 
-  async function handleMessage(payload) {
+  async function handleMessage(payload, ctx = {}) {
     if (Array.isArray(payload)) {
       if (payload.length === 0) {
         return makeError(null, JSONRPC_ERRORS.INVALID_REQUEST, "Invalid Request: empty batch.");
       }
       const results = [];
       for (const item of payload) {
-        const res = await handleSingleMessage(item);
+        const res = await handleSingleMessage(item, ctx);
         if (res !== null) {
           results.push(res);
         }
       }
       return results.length > 0 ? results : null;
     }
-    return handleSingleMessage(payload);
+    return handleSingleMessage(payload, ctx);
   }
 
-  async function handleRawLine(rawLine) {
+  async function handleRawLine(rawLine, ctx = {}) {
     const trimmed = String(rawLine ?? "").trim();
     if (trimmed.length === 0) {
       return null;
@@ -230,7 +230,7 @@ export function createMcpHandler(options) {
       const reason = err instanceof Error ? err.message : String(err);
       return makeError(null, JSONRPC_ERRORS.PARSE_ERROR, `Parse error: ${reason}`);
     }
-    return handleMessage(parsed);
+    return handleMessage(parsed, ctx);
   }
 
   return {
@@ -257,27 +257,98 @@ export function startStdioServer({
     crlfDelay: Infinity
   });
 
-  let chain = Promise.resolve();
+  const inFlightRequests = new Map();
+  const activeTasks = new Set();
 
-  function enqueueLine(line) {
-    chain = chain
+  function writeResponse(response) {
+    output.write(`${JSON.stringify(response)}\n`);
+  }
+
+  function dispatchLine(line) {
+    const trimmed = String(line ?? "").trim();
+    if (trimmed.length === 0) {
+      return;
+    }
+
+    let parsed = null;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      parsed = null;
+    }
+
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      parsed.method === "notifications/cancelled"
+    ) {
+      const cancelId = parsed.params?.requestId;
+      if (cancelId !== undefined && cancelId !== null) {
+        const targetController = inFlightRequests.get(String(cancelId));
+        if (targetController) {
+          targetController.abort(new Error("Request cancelled by client"));
+        }
+      }
+      const cancelTask = Promise.resolve()
+        .then(async () => {
+          const response = await handler.handleRawLine(line);
+          if (response !== null) {
+            writeResponse(response);
+          }
+        })
+        .catch((err) => {
+          const message = err instanceof Error ? err.stack || err.message : String(err);
+          error.write(`[shopfoil-mcp] unexpected transport error: ${message}\n`);
+        });
+      activeTasks.add(cancelTask);
+      cancelTask.finally(() => activeTasks.delete(cancelTask));
+      return;
+    }
+
+    const requestKey =
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      parsed.id !== undefined &&
+      parsed.id !== null
+        ? String(parsed.id)
+        : null;
+    const controller = requestKey !== null ? new AbortController() : null;
+    if (requestKey !== null && controller !== null) {
+      inFlightRequests.set(requestKey, controller);
+    }
+
+    const task = Promise.resolve()
       .then(async () => {
-        const response = await handler.handleRawLine(line);
-        if (response !== null) {
-          output.write(`${JSON.stringify(response)}\n`);
+        const response = await handler.handleRawLine(line, {
+          signal: controller?.signal
+        });
+        if (response !== null && !controller?.signal.aborted) {
+          writeResponse(response);
         }
       })
       .catch((err) => {
-        const message = err instanceof Error ? err.stack || err.message : String(err);
-        error.write(`[shopfoil-mcp] unexpected transport error: ${message}\n`);
+        if (!controller?.signal.aborted) {
+          const message = err instanceof Error ? err.stack || err.message : String(err);
+          error.write(`[shopfoil-mcp] unexpected transport error: ${message}\n`);
+        }
+      })
+      .finally(() => {
+        if (requestKey !== null && inFlightRequests.get(requestKey) === controller) {
+          inFlightRequests.delete(requestKey);
+        }
       });
+
+    activeTasks.add(task);
+    task.finally(() => activeTasks.delete(task));
   }
 
-  rl.on("line", enqueueLine);
+  rl.on("line", dispatchLine);
 
   const done = new Promise((resolve) => {
     rl.once("close", () => {
-      chain.finally(() => resolve());
+      Promise.allSettled([...activeTasks]).finally(() => resolve());
     });
   });
 

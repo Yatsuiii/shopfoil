@@ -359,11 +359,19 @@ export async function bridgeRequestToHandler(webRequest, handleRequest, options 
   } catch (err) {
     if (!nodeRes.writableEnded) {
       const status = typeof err?.statusCode === "number" ? err.statusCode : 500;
+      if (status >= 500) {
+        console.error("[shopfoil-shim-500]", err);
+      }
       nodeRes.writeHead(status, {
         "Content-Type": "application/json; charset=utf-8",
         "Cache-Control": "no-store",
       });
-      nodeRes.end(JSON.stringify({ ok: false, error: err?.message || "Internal server error" }));
+      nodeRes.end(
+        JSON.stringify({
+          ok: false,
+          error: status >= 500 ? "Internal server error" : err?.message || "Request failed",
+        }),
+      );
     }
   }
 
